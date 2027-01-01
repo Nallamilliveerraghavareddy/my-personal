@@ -17,7 +17,7 @@ on:
           - "true"
           - "false"
       send_test_alert:
-        description: "Send a live-data TEST call to Telegram right now"
+        description: "Send a live-data SYSTEM CHECK call to Telegram right now"
         required: false
         default: "false"
         type: choice
@@ -54,19 +54,22 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
           BOT_TIMEFRAMES: "1m,3m,5m,15m"
           BOT_LOOP_MINUTES: "5"
+          SIGNAL_COOLDOWN_MINUTES: "15"
+          REQUIRE_HTF_ALIGNMENT: "true"
           IGNORE_MARKET_HOURS: ${{ github.event.inputs.ignore_market_hours || 'false' }}
           SEND_TEST_ALERT: ${{ github.event.inputs.send_test_alert || 'false' }}
         run: python bot.py
 
-      - name: Commit updated last_signals.json (prevent duplicates)
+      - name: Commit updated bot_state.json (dedup, cooldowns & live trade tracking)
         run: |
-          if [ -f last_signals.json ] && [ -n "$(git status --porcelain last_signals.json)" ]; then
+          if [ -f bot_state.json ] && [ -n "$(git status --porcelain bot_state.json)" ]; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add last_signals.json
-            git commit -m "chore: update last_signals.json [skip ci]"
+            git add bot_state.json
+            git commit -m "chore: update bot_state.json [skip ci]"
             git push
           fi

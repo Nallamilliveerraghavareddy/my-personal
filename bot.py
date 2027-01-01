@@ -1,13 +1,17 @@
-"""Multi-Asset, Multi-Timeframe (1m, 3m, 5m, 15m) Confluence Bot with Best Option Strike & Targets.
+"""Institutional-Grade Multi-Asset, Multi-TF (1m/3m/5m/15m) Options Signal Bot.
 
-- Timeframes: Evaluates 1m, 3m, 5m, and 15m closed candles simultaneously (zero repainting).
-  Uses 2 efficient fetches per active asset (1m -> 1m & 3m; 5m -> 5m & 15m) to avoid rate limits.
-- Indian Index & NSE Equities: Upstox API v3 candles + Upstox v2 Live Option Chain (09:15-15:15 IST)
-- Commodities (Gold, Silver, Crude Oil): Yahoo Finance futures + GLD/SLV/USO option chains (09:00-23:30 IST)
-- US Stocks (AAPL, NVDA, TSLA, MSFT, QQQ): Yahoo Finance candles + live option chains (09:30-16:00 ET)
-- Runs every 1 minute via --loop-minutes 5 inside a 5-minute GitHub Actions cron (or standalone loop).
-- Automatically selects the optimal Call (BUY) / Put (SELL) strike (~0.55 Delta, liquid, tight spread)
-  and computes Delta-Gamma projected Option Entry, Stop-Loss, Target 1, and Target 2.
+Built for high reliability and transparent tracking in Telegram groups:
+- Multi-Market: Indian Equities/Index (Upstox v3 + v2 Live Option Chain), Commodities (Yahoo + GLD/SLV/USO
+  options), and US Equities/ETF (Yahoo + live option chains).
+- Multi-Timeframe (1m, 3m, 5m, 15m): Strict zero-repainting closed candles, HTF trend alignment filter
+  (lower TFs must agree with 15m trend), volume surge confirmation, and automatic merging when multiple TFs
+  fire on the same asset in the same cycle (zero spam).
+- Best Option Strike & Targets: Selects liquid ~0.55 Delta Call/Put strikes (auto-rolling 0-DTE expiries,
+  rejecting wide illiquid spreads > 6%) with Delta-Gamma projected Option Entry, SL, Target 1, and Target 2.
+- Live Trade Lifecycle Tracking: Automatically replies to the original Telegram call when Target 1 hits
+  (trailing SL to breakeven), Target 2 hits, Stop-Loss hits, or EOD square-off occurs.
+- Fault Tolerance: HTTP retries with backoff, stale-candle rejection, per-asset cooldowns, atomic state
+  persistence (bot_state.json), and optional ADMIN_CHAT_ID health alerts on Upstox auth errors.
 """
 
 from __future__ import annotations
@@ -35,7 +39,7 @@ except Exception:
     ta = None
 
 # =============================================================================
-# User Configuration — Add/Remove Timeframes & Symbols Here
+# User Configuration — Add/Remove Timeframes, Symbols & Guardrails Here
 # =============================================================================
 TIMEFRAMES: list[str] = [
     tf.strip()
@@ -53,6 +57,7 @@ WATCHLIST: list[dict] = [
         "yf_ticker": "^NSEI",
         "option_cycle": "weekly",
         "strike_step": 50,
+        "has_volume": False,
     },
     {
         "name": "RELIANCE",
@@ -62,6 +67,7 @@ WATCHLIST: list[dict] = [
         "yf_ticker": "RELIANCE.NS",
         "option_cycle": "monthly",
         "strike_step": 20,
+        "has_volume": True,
     },
     {
         "name": "HDFCBANK",
@@ -71,6 +77,7 @@ WATCHLIST: list[dict] = [
         "yf_ticker": "HDFCBANK.NS",
         "option_cycle": "monthly",
         "strike_step": 20,
+        "has_volume": True,
     },
     {
         "name": "ICICIBANK",
@@ -80,6 +87,7 @@ WATCHLIST: list[dict] = [
         "yf_ticker": "ICICIBANK.NS",
         "option_cycle": "monthly",
         "strike_step": 20,
+        "has_volume": True,
     },
     {
         "name": "TCS",
@@ -89,6 +97,7 @@ WATCHLIST: list[dict] = [
         "yf_ticker": "TCS.NS",
         "option_cycle": "monthly",
         "strike_step": 50,
+        "has_volume": True,
     },
     # --- Commodities (Futures signals + liquid ETF options via GLD/SLV/USO) ---
     {
@@ -98,6 +107,7 @@ WATCHLIST: list[dict] = [
         "upstox_key": "",
         "yf_ticker": "GC=F",
         "option_yf_ticker": "GLD",
+        "has_volume": True,
     },
     {
         "name": "SILVER",
@@ -106,6 +116,7 @@ WATCHLIST: list[dict] = [
         "upstox_key": "",
         "yf_ticker": "SI=F",
         "option_yf_ticker": "SLV",
+        "has_volume": True,
     },
     {
         "name": "CRUDE OIL",
@@ -114,13 +125,14 @@ WATCHLIST: list[dict] = [
         "upstox_key": "",
         "yf_ticker": "CL=F",
         "option_yf_ticker": "USO",
+        "has_volume": True,
     },
     # --- US Equities & ETF (NYSE / NASDAQ hours + Yahoo live option chains) ---
-    {"name": "AAPL", "market": "US_EQUITY", "currency": "$", "upstox_key": "", "yf_ticker": "AAPL"},
-    {"name": "NVDA", "market": "US_EQUITY", "currency": "$", "upstox_key": "", "yf_ticker": "NVDA"},
-    {"name": "TSLA", "market": "US_EQUITY", "currency": "$", "upstox_key": "", "yf_ticker": "TSLA"},
-    {"name": "MSFT", "market": "US_EQUITY", "currency": "$", "upstox_key": "", "yf_ticker": "MSFT"},
-    {"name": "QQQ (NASDAQ)", "market": "US_EQUITY", "currency": "$", "upstox_key": "", "yf_ticker": "QQQ"},
+    {"name": "AAPL", "market": "US_EQUITY", "currency": "$", "upstox_key": "", "yf_ticker": "AAPL", "has_volume": True},
+    {"name": "NVDA", "market": "US_EQUITY", "currency": "$", "upstox_key": "", "yf_ticker": "NVDA", "has_volume": True},
+    {"name": "TSLA", "market": "US_EQUITY", "currency": "$", "upstox_key": "", "yf_ticker": "TSLA", "has_volume": True},
+    {"name": "MSFT", "market": "US_EQUITY", "currency": "$", "upstox_key": "", "yf_ticker": "MSFT", "has_volume": True},
+    {"name": "QQQ (NASDAQ)", "market": "US_EQUITY", "currency": "$", "upstox_key": "", "yf_ticker": "QQQ", "has_volume": True},
 ]
 
 INTERVAL_MAP: dict[str, tuple[str, int, int]] = {
@@ -133,7 +145,6 @@ INTERVAL_MAP: dict[str, tuple[str, int, int]] = {
 }
 
 RESAMPLE_RULES: dict[str, tuple[str, str, int]] = {
-    # target_tf -> (base_fetch_tf, pandas_rule, bar_seconds)
     "1m": ("1m", "", 60),
     "3m": ("1m", "3min", 180),
     "5m": ("5m", "", 300),
@@ -142,6 +153,9 @@ RESAMPLE_RULES: dict[str, tuple[str, str, int]] = {
     "1h": ("5m", "60min", 3600),
 }
 
+TF_PRIORITY = {"1m": 1, "3m": 2, "5m": 3, "15m": 4, "30m": 5, "1h": 6}
+
+# Strategy & Trust Guardrails
 EMA_FAST = 21
 EMA_SLOW = 50
 EMA_TREND = 200
@@ -150,24 +164,30 @@ ADX_LEN = 14
 ATR_LEN = 14
 
 ADX_MIN = 25.0
+ADX_STRONG = 30.0
+VOL_SURGE_MULT = 1.05       # Require closed bar volume >= 1.05x 20-bar avg (when volume exists)
 ATR_SL_MULT = 1.5
 RR_TP1 = 1.5
 RR_TP2 = 2.5
 
+SIGNAL_COOLDOWN_MINUTES = int(os.getenv("SIGNAL_COOLDOWN_MINUTES", "15"))
+REQUIRE_HTF_ALIGNMENT = os.getenv("REQUIRE_HTF_ALIGNMENT", "true").strip().lower() == "true"
+
 # Option Strike Selection Parameters
-TARGET_DELTA = 0.55       # ATM to 1-step ITM: strong directional capture + lower theta burn
+TARGET_DELTA = 0.55
 MIN_ABS_DELTA = 0.38
 MAX_ABS_DELTA = 0.72
-MAX_OPT_SL_PCT = 0.35     # Cap option SL at 35% of premium
+MAX_BID_ASK_SPREAD_PCT = 0.06  # Reject illiquid strikes with >6% bid-ask spread
+MAX_OPT_SL_PCT = 0.35          # Cap option SL at 35% of premium
 
-STATE_FILE = Path(__file__).resolve().parent / "last_signals.json"
+STATE_FILE = Path(__file__).resolve().parent / "bot_state.json"
 IST = ZoneInfo("Asia/Kolkata")
 US_EASTERN = ZoneInfo("America/New_York")
 UPSTOX_BASE = "https://api.upstox.com"
 
 
 def load_local_env() -> None:
-    """Load local .env when running on your Mac/server (GitHub Actions injects Secrets via env)."""
+    """Load local .env when running on Mac/server (GitHub Actions injects Secrets via env)."""
     env_path = Path(__file__).resolve().parent / ".env"
     if not env_path.exists():
         return
@@ -182,10 +202,61 @@ def load_local_env() -> None:
 
 
 # =============================================================================
-# Per-Market Trading Hours & Per-Asset/Timeframe State Persistence
+# Resilient HTTP Helper & Admin Health Alerts
+# =============================================================================
+def _request_with_retry(
+    method: str,
+    url: str,
+    *,
+    headers: dict | None = None,
+    params: dict | None = None,
+    json_body: dict | None = None,
+    timeout: int = 20,
+    retries: int = 3,
+) -> requests.Response:
+    """Execute an HTTP request with exponential backoff on transient 429/5xx/network errors."""
+    last_exc: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.request(
+                method,
+                url,
+                headers=headers,
+                params=params,
+                json=json_body,
+                timeout=timeout,
+            )
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries:
+                time.sleep(1.5 * attempt)
+                continue
+            return resp
+        except Exception as exc:
+            last_exc = exc
+            if attempt < retries:
+                time.sleep(1.5 * attempt)
+    raise RuntimeError(f"HTTP {method} {url} failed after {retries} attempts: {last_exc}")
+
+
+def notify_admin_once_daily(state: dict, alert_key: str, text_html: str) -> None:
+    """Send operational error alerts (e.g. expired Upstox token) to ADMIN_CHAT_ID at most once/day."""
+    admin_chat = os.getenv("ADMIN_CHAT_ID", "").strip()
+    if not admin_chat:
+        return
+    today_str = datetime.now(IST).date().isoformat()
+    sent_log = state.setdefault("admin_alerts", {})
+    if sent_log.get(alert_key) == today_str:
+        return
+    try:
+        send_telegram_alert(text_html, chat_id_override=admin_chat)
+        sent_log[alert_key] = today_str
+    except Exception as exc:
+        print(f"[ADMIN ALERT FAILED] {exc}", file=sys.stderr)
+
+
+# =============================================================================
+# Per-Market Trading Hours & Atomic State Persistence
 # =============================================================================
 def is_market_open(market: str, now_utc: datetime | None = None) -> bool:
-    """Check whether the given market (IN_EQUITY, COMMODITY, US_EQUITY) is currently open."""
     now = now_utc or datetime.now(IST)
     if market == "IN_EQUITY":
         dt = now.astimezone(IST)
@@ -199,24 +270,64 @@ def is_market_open(market: str, now_utc: datetime | None = None) -> bool:
     return False
 
 
-def load_signal_state() -> dict[str, str]:
+def is_eod_squareoff_window(market: str, now_utc: datetime | None = None) -> bool:
+    """Return True near market close so open intraday calls are cleanly closed out."""
+    now = now_utc or datetime.now(IST)
+    if market == "IN_EQUITY":
+        dt = now.astimezone(IST)
+        return dt.weekday() < 5 and (dt.hour * 100 + dt.minute) >= 1515
+    if market == "COMMODITY":
+        dt = now.astimezone(IST)
+        return dt.weekday() < 5 and (dt.hour * 100 + dt.minute) >= 2325
+    if market == "US_EQUITY":
+        dt = now.astimezone(US_EASTERN)
+        return dt.weekday() < 5 and (dt.hour * 100 + dt.minute) >= 1555
+    return False
+
+
+def load_bot_state() -> dict:
+    default = {"last_signals": {}, "cooldowns": {}, "open_trades": {}, "admin_alerts": {}}
     if not STATE_FILE.exists():
-        return {}
+        return default
     try:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        if isinstance(data, dict):
+            for k, v in default.items():
+                data.setdefault(k, v)
+            return data
     except Exception:
-        return {}
+        pass
+    return default
 
 
-def save_signal_state(state: dict[str, str]) -> None:
-    STATE_FILE.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+def save_bot_state(state: dict) -> None:
+    tmp = STATE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(STATE_FILE)
+
+
+def is_on_cooldown(state: dict, asset_name: str, signal_type: str, now_ist: datetime | None = None) -> bool:
+    now = now_ist or datetime.now(IST)
+    key = f"{asset_name}|{signal_type}"
+    last_iso = state.get("cooldowns", {}).get(key)
+    if not last_iso:
+        return False
+    try:
+        last_dt = datetime.fromisoformat(last_iso)
+        return (now - last_dt) < timedelta(minutes=SIGNAL_COOLDOWN_MINUTES)
+    except Exception:
+        return False
+
+
+def mark_cooldown(state: dict, asset_name: str, signal_type: str, now_ist: datetime | None = None) -> None:
+    now = now_ist or datetime.now(IST)
+    state.setdefault("cooldowns", {})[f"{asset_name}|{signal_type}"] = now.isoformat()
 
 
 # =============================================================================
 # Market Data Fetching (Upstox API v3 for India + Yahoo Finance for Global)
 # =============================================================================
-def fetch_ohlcv_upstox(instrument_key: str, interval: str) -> pd.DataFrame:
+def fetch_ohlcv_upstox(instrument_key: str, interval: str, state: dict | None = None) -> pd.DataFrame:
     token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
     if not token:
         raise RuntimeError("UPSTOX_ACCESS_TOKEN is not set.")
@@ -237,7 +348,14 @@ def fetch_ohlcv_upstox(instrument_key: str, interval: str) -> pd.DataFrame:
         f"{UPSTOX_BASE}/v3/historical-candle/{enc_key}/{unit}/{num}/{end_date}/{start_date}",
         f"{UPSTOX_BASE}/v3/historical-candle/intraday/{enc_key}/{unit}/{num}",
     ):
-        resp = requests.get(url, headers=headers, timeout=20)
+        resp = _request_with_retry("GET", url, headers=headers, timeout=20)
+        if resp.status_code == 401 and state is not None:
+            notify_admin_once_daily(
+                state,
+                "upstox_401",
+                "⚠️ <b>Bot Health Alert:</b> Upstox API returned <code>401 Unauthorized</code>. "
+                "Please refresh <code>UPSTOX_ACCESS_TOKEN</code> in GitHub Secrets. Bot fell back to Yahoo Finance.",
+            )
         resp.raise_for_status()
         payload = resp.json()
         if payload.get("status") != "success":
@@ -281,18 +399,17 @@ def fetch_ohlcv_yfinance(ticker: str, interval: str) -> pd.DataFrame:
     return df.iloc[:-1] if len(df) > 1 else df  # Drop forming bar
 
 
-def fetch_base_ohlcv(asset: dict, base_tf: str) -> tuple[pd.DataFrame, str]:
+def fetch_base_ohlcv(asset: dict, base_tf: str, state: dict | None = None) -> tuple[pd.DataFrame, str]:
     upstox_key = str(asset.get("upstox_key", "")).strip()
     if upstox_key and os.getenv("UPSTOX_ACCESS_TOKEN", "").strip():
         try:
-            return fetch_ohlcv_upstox(upstox_key, base_tf), "Upstox Live v3"
+            return fetch_ohlcv_upstox(upstox_key, base_tf, state=state), "Upstox Live v3"
         except Exception as exc:
             print(f"[{asset['name']} {base_tf}] Upstox fallback to Yahoo Finance: {exc}")
     return fetch_ohlcv_yfinance(asset["yf_ticker"], base_tf), "Yahoo Finance"
 
 
 def resample_closed_bars(df: pd.DataFrame, rule: str, bar_seconds: int, now_ist: datetime | None = None) -> pd.DataFrame:
-    """Resample base OHLCV to higher timeframe and drop any still-forming bucket (zero repainting)."""
     if not rule:
         return df
     res = (
@@ -303,25 +420,33 @@ def resample_closed_bars(df: pd.DataFrame, rule: str, bar_seconds: int, now_ist:
     if res.empty:
         return res
     now = now_ist or datetime.now(IST)
-    # Exclude the last bucket if its closing time has not yet passed
     if res.index[-1].to_pydatetime() + timedelta(seconds=bar_seconds + 5) > now:
         res = res.iloc[:-1]
     return res
 
 
-def fetch_multi_tf_ohlcv(asset: dict, timeframes: list[str]) -> dict[str, tuple[pd.DataFrame, str]]:
-    """Fetch only the minimal base intervals needed (e.g. 1m & 5m) and derive all requested TFs."""
-    base_needed = sorted({RESAMPLE_RULES[tf][0] for tf in timeframes if tf in RESAMPLE_RULES})
+def is_bar_fresh(bar_ts: pd.Timestamp, bar_seconds: int, now_ist: datetime | None = None) -> bool:
+    """Reject stale candles during live sessions so the group never gets delayed/old signals."""
+    now = now_ist or datetime.now(IST)
+    age_seconds = (now - bar_ts.to_pydatetime()).total_seconds()
+    max_allowed = max(bar_seconds * 4, 1200)  # At most 4 bars or 20 minutes old
+    return 0 <= age_seconds <= max_allowed
+
+
+def fetch_multi_tf_ohlcv(asset: dict, timeframes: list[str], state: dict | None = None) -> dict[str, tuple[pd.DataFrame, str]]:
+    """Fetch only minimal base intervals (1m & 5m) and derive all requested timeframes + 15m HTF."""
+    tfs_to_build = list(dict.fromkeys(list(timeframes) + (["15m"] if REQUIRE_HTF_ALIGNMENT else [])))
+    base_needed = sorted({RESAMPLE_RULES[tf][0] for tf in tfs_to_build if tf in RESAMPLE_RULES})
     base_cache: dict[str, tuple[pd.DataFrame, str]] = {}
 
     for btf in base_needed:
         try:
-            base_cache[btf] = fetch_base_ohlcv(asset, btf)
+            base_cache[btf] = fetch_base_ohlcv(asset, btf, state=state)
         except Exception as exc:
             print(f"[{asset['name']}] Base {btf} fetch failed: {exc}", file=sys.stderr)
 
     out: dict[str, tuple[pd.DataFrame, str]] = {}
-    for tf in timeframes:
+    for tf in tfs_to_build:
         if tf not in RESAMPLE_RULES:
             continue
         base_tf, rule, bar_sec = RESAMPLE_RULES[tf]
@@ -335,7 +460,7 @@ def fetch_multi_tf_ohlcv(asset: dict, timeframes: list[str]) -> dict[str, tuple[
 
 
 # =============================================================================
-# Indicator Computation & Confluence Strategy
+# Indicator Computation, HTF Alignment & Confluence Strategy
 # =============================================================================
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     data = df.copy()
@@ -376,21 +501,51 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
         dx = 100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
         data["adx"] = dx.ewm(alpha=1 / ADX_LEN, adjust=False).mean()
 
+    data["vol_sma20"] = data["volume"].rolling(20, min_periods=5).mean()
     return data.dropna(subset=["ema21", "ema50", "ema200", "rsi", "atr", "adx"])
 
 
-def evaluate_closed_candle(asset: dict, df: pd.DataFrame, data_source: str, timeframe: str) -> dict | None:
+def get_htf_bias(htf_df: pd.DataFrame | None) -> str | None:
+    """Return 'BUY' if 15m close > EMA50 and EMA21 >= EMA50, 'SELL' if opposite, else None."""
+    if htf_df is None or len(htf_df) < 2:
+        return None
+    bar = htf_df.iloc[-1]
+    c, e21, e50 = float(bar["close"]), float(bar["ema21"]), float(bar["ema50"])
+    if c > e50 and e21 >= e50:
+        return "BUY"
+    if c < e50 and e21 <= e50:
+        return "SELL"
+    return None
+
+
+def evaluate_closed_candle(
+    asset: dict,
+    df: pd.DataFrame,
+    data_source: str,
+    timeframe: str,
+    htf_bias: str | None = None,
+    ignore_freshness: bool = False,
+) -> dict | None:
     if len(df) < 2:
         return None
 
-    bar = df.iloc[-1]  # Strictly last CLOSED candle (forming bar excluded during fetch/resample)
+    bar = df.iloc[-1]
     bar_ts = df.index[-1]
+    bar_seconds = RESAMPLE_RULES.get(timeframe, ("5m", "", 300))[2]
+
+    if not ignore_freshness and not is_bar_fresh(bar_ts, bar_seconds):
+        print(f"[{asset['name']} | {timeframe}] Skipping stale bar ({bar_ts.strftime('%Y-%m-%d %H:%M IST')}).")
+        return None
+
     close, ema21, ema50, ema200 = float(bar["close"]), float(bar["ema21"]), float(bar["ema50"]), float(bar["ema200"])
     rsi, adx, atr = float(bar["rsi"]), float(bar["adx"]), float(bar["atr"])
+    vol = float(bar.get("volume", 0.0) or 0.0)
+    vol_avg = float(bar.get("vol_sma20", 0.0) or 0.0)
+    vol_ratio = (vol / vol_avg) if (asset.get("has_volume", True) and vol > 0 and vol_avg > 0) else None
 
     print(
         f"[{asset['market']} | {asset['name']} | {timeframe} | {data_source}] "
-        f"{bar_ts.strftime('%H:%M IST')} Close={close:.2f} RSI={rsi:.1f} ADX={adx:.1f} ATR={atr:.2f}"
+        f"{bar_ts.strftime('%H:%M IST')} Close={close:.2f} RSI={rsi:.1f} ADX={adx:.1f} ATR={atr:.2f} HTF={htf_bias}"
     )
 
     if adx <= ADX_MIN or atr <= 0:
@@ -402,6 +557,20 @@ def evaluate_closed_candle(asset: dict, df: pd.DataFrame, data_source: str, time
         signal_type, direction = "SELL", -1
     else:
         return None
+
+    # Higher-timeframe alignment guardrail for fast timeframes (1m, 3m, 5m)
+    if REQUIRE_HTF_ALIGNMENT and timeframe in ("1m", "3m", "5m") and htf_bias and htf_bias != signal_type:
+        print(f"[{asset['name']} | {timeframe}] Filtered {signal_type}: conflicts with 15m HTF bias ({htf_bias}).")
+        return None
+
+    # Volume confirmation guardrail for equities/commodities with reliable volume
+    if vol_ratio is not None and vol_ratio < VOL_SURGE_MULT:
+        print(f"[{asset['name']} | {timeframe}] Filtered {signal_type}: weak volume ({vol_ratio:.2f}x avg).")
+        return None
+
+    # Transparent confidence grade
+    is_a_plus = (adx >= ADX_STRONG) and (htf_bias == signal_type or timeframe == "15m") and (vol_ratio is None or vol_ratio >= 1.25)
+    grade = "A+ (High Conviction)" if is_a_plus else "A (Standard Confluence)"
 
     risk = ATR_SL_MULT * atr
     sl = close - direction * risk
@@ -416,7 +585,11 @@ def evaluate_closed_candle(asset: dict, df: pd.DataFrame, data_source: str, time
         "instrument": asset["upstox_key"] if data_source.startswith("Upstox") else asset["yf_ticker"],
         "data_source": data_source,
         "interval": timeframe,
+        "timeframes": [timeframe],
         "signal": signal_type,
+        "grade": grade,
+        "htf_bias": htf_bias or "N/A",
+        "vol_ratio": round(vol_ratio, 2) if vol_ratio is not None else None,
         "entry": round(close, 2),
         "sl": round(sl, 2),
         "tp1": round(tp1, 2),
@@ -446,7 +619,6 @@ def _norm_pdf(x: float) -> float:
 
 
 def estimate_bs_greeks(spot: float, strike: float, dte: int, iv: float, is_call: bool, r: float = 0.05) -> tuple[float, float]:
-    """Estimate Black-Scholes (delta, gamma) when a feed (e.g. Yahoo Finance) omits Greeks."""
     t = max(dte, 1) / 365.0
     sigma = iv if 0.05 <= iv <= 3.0 else 0.25
     if spot <= 0 or strike <= 0:
@@ -466,7 +638,6 @@ def compute_option_targets(
     abs_delta: float,
     gamma: float,
 ) -> dict:
-    """Project Option SL, Target 1, and Target 2 from underlying moves using Delta + Gamma."""
     d = min(max(abs_delta, 0.35), 0.78)
     g = max(0.0, gamma)
 
@@ -499,7 +670,6 @@ def compute_option_targets(
 
 
 def _score_candidate(abs_delta: float, oi: float, volume: float, bid: float, ask: float, ltp: float) -> float:
-    """Rank option strikes: favor ~0.55 delta, high OI/volume, and tight bid-ask spread."""
     delta_penalty = abs(abs_delta - TARGET_DELTA) * 12.0
     liquidity_bonus = 0.25 * math.log1p(max(oi, 0.0)) + 0.20 * math.log1p(max(volume, 0.0))
     spread_penalty = 0.0
@@ -531,7 +701,8 @@ def _fetch_upstox_option_chain(instrument_key: str, expiry_param: str) -> list[d
     token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
     if not token:
         return []
-    resp = requests.get(
+    resp = _request_with_retry(
+        "GET",
         f"{UPSTOX_BASE}/v2/option/chain",
         params={"instrument_key": instrument_key, "expiry_date": expiry_param},
         headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
@@ -545,7 +716,6 @@ def _fetch_upstox_option_chain(instrument_key: str, expiry_param: str) -> list[d
 
 
 def select_best_option_upstox(asset: dict, signal_type: str, spot: float, risk_move: float) -> dict | None:
-    """Pick the best NSE Call/Put strike from Upstox live option chain and compute option targets."""
     instrument_key = str(asset.get("upstox_key", "")).strip()
     if not instrument_key or not os.getenv("UPSTOX_ACCESS_TOKEN", "").strip():
         return None
@@ -598,6 +768,10 @@ def select_best_option_upstox(asset: dict, signal_type: str, spot: float, risk_m
         if entry_px <= 0:
             continue
 
+        # Liquidity guard: reject illiquid wide spreads (>6%)
+        if bid > 0 and ask > bid and ((ask - bid) / entry_px) > MAX_BID_ASK_SPREAD_PCT:
+            continue
+
         raw_delta = float(greeks.get("delta") or 0)
         raw_gamma = float(greeks.get("gamma") or 0)
         iv = float(greeks.get("iv") or 0)
@@ -644,7 +818,6 @@ def select_best_option_upstox(asset: dict, signal_type: str, spot: float, risk_m
 
 
 def select_best_option_yfinance(asset: dict, signal_type: str, spot: float, risk_pct: float) -> dict | None:
-    """Pick the best US Stock / Commodity ETF Call or Put strike via Yahoo Finance option chain."""
     opt_ticker = str(asset.get("option_yf_ticker") or asset.get("yf_ticker") or "").strip()
     if not opt_ticker or opt_ticker.startswith("^") or opt_ticker.endswith("=F"):
         return None
@@ -705,6 +878,9 @@ def select_best_option_yfinance(asset: dict, signal_type: str, spot: float, risk
         if entry_px <= 0:
             continue
 
+        if bid > 0 and ask > bid and ((ask - bid) / entry_px) > MAX_BID_ASK_SPREAD_PCT:
+            continue
+
         est_delta, est_gamma = estimate_bs_greeks(opt_spot, strike, max(chosen_dte, 1), iv, is_call)
         abs_delta = abs(est_delta)
         score = _score_candidate(abs_delta, oi, vol, bid, ask, entry_px)
@@ -745,7 +921,6 @@ def select_best_option_yfinance(asset: dict, signal_type: str, spot: float, risk
 
 
 def select_best_option(asset: dict, signal_type: str, spot: float, risk_move: float, risk_pct: float) -> dict | None:
-    """Route option-chain lookup by market with safe fallback so alerts never fail."""
     try:
         if asset["market"] == "IN_EQUITY":
             return select_best_option_upstox(asset, signal_type, spot, risk_move)
@@ -753,6 +928,80 @@ def select_best_option(asset: dict, signal_type: str, spot: float, risk_move: fl
     except Exception as exc:
         print(f"[{asset['name']}] Option chain lookup skipped: {exc}")
         return None
+
+
+# =============================================================================
+# Live Trade Lifecycle Tracking (Target 1 / Target 2 / SL / EOD Updates)
+# =============================================================================
+def check_open_trade_lifecycle(asset: dict, latest_df: pd.DataFrame, state: dict) -> bool:
+    """Check if an active call hit T1, T2, SL, or EOD and send a threaded Telegram reply."""
+    open_trades = state.setdefault("open_trades", {})
+    trade = open_trades.get(asset["name"])
+    if not trade or latest_df.empty:
+        return False
+
+    bar = latest_df.iloc[-1]
+    high, low, close = float(bar["high"]), float(bar["low"]), float(bar["close"])
+    cur = html.escape(trade["currency"])
+    side = trade["signal"]
+    reply_id = trade.get("message_id")
+    contract_line = f" | <code>{html.escape(trade['contract'])}</code>" if trade.get("contract") else ""
+    now_str = datetime.now(IST).strftime("%H:%M IST")
+
+    # Determine active SL (trailed to entry/breakeven after T1 is booked)
+    active_sl = trade["entry"] if trade.get("tp1_hit") else trade["sl"]
+    hit_tp2 = (high >= trade["tp2"]) if side == "BUY" else (low <= trade["tp2"])
+    hit_tp1 = (not trade.get("tp1_hit")) and ((high >= trade["tp1"]) if side == "BUY" else (low <= trade["tp1"]))
+    hit_sl = (low <= active_sl) if side == "BUY" else (high >= active_sl)
+
+    if hit_tp2:
+        msg = (
+            f"🏆 <b>TARGET 2 HIT — {html.escape(asset['name'])} ({side})</b>{contract_line}\n"
+            f"• <b>Spot Reached:</b> {cur}{trade['tp2']:.2f} (R:R 1:{trade['rr_tp2']}) | 🕒 {now_str}\n"
+            f"✅ <i>Full profit target achieved — trade closed.</i>"
+        )
+        send_telegram_alert(msg, reply_to_message_id=reply_id)
+        del open_trades[asset["name"]]
+        return True
+
+    if hit_tp1:
+        trade["tp1_hit"] = True
+        msg = (
+            f"✅ <b>TARGET 1 HIT — {html.escape(asset['name'])} ({side})</b>{contract_line}\n"
+            f"• <b>Spot Reached:</b> {cur}{trade['tp1']:.2f} (R:R 1:{trade['rr_tp1']}) | 🕒 {now_str}\n"
+            f"🛡️ <i>Action: Book partial profits and trail Stop-Loss to Cost ({cur}{trade['entry']:.2f}).</i>"
+        )
+        send_telegram_alert(msg, reply_to_message_id=reply_id)
+        return True
+
+    if hit_sl:
+        if trade.get("tp1_hit"):
+            msg = (
+                f"🛡️ <b>BREAKEVEN EXIT (After T1) — {html.escape(asset['name'])} ({side})</b>{contract_line}\n"
+                f"• <b>Remaining Qty Closed at Cost:</b> {cur}{active_sl:.2f} | 🕒 {now_str}\n"
+                f"✅ <i>T1 profit locked; remaining position protected at breakeven.</i>"
+            )
+        else:
+            msg = (
+                f"🛑 <b>STOP-LOSS HIT — {html.escape(asset['name'])} ({side})</b>{contract_line}\n"
+                f"• <b>Spot SL Triggered:</b> {cur}{active_sl:.2f} | 🕒 {now_str}\n"
+                f"📌 <i>Risk strictly respected — trade closed.</i>"
+            )
+        send_telegram_alert(msg, reply_to_message_id=reply_id)
+        del open_trades[asset["name"]]
+        return True
+
+    if is_eod_squareoff_window(asset["market"]):
+        msg = (
+            f"⏰ <b>EOD INTRADAY SQUARE-OFF — {html.escape(asset['name'])} ({side})</b>{contract_line}\n"
+            f"• <b>Exit Spot Price:</b> {cur}{close:.2f} (Entry: {cur}{trade['entry']:.2f}) | 🕒 {now_str}\n"
+            f"📌 <i>No overnight carry — intraday position closed cleanly.</i>"
+        )
+        send_telegram_alert(msg, reply_to_message_id=reply_id)
+        del open_trades[asset["name"]]
+        return True
+
+    return False
 
 
 # =============================================================================
@@ -787,7 +1036,7 @@ def _format_option_block(opt: dict | None, asset: dict, signal_type: str, spot: 
         return (
             f"⚡ <b>Suggested Option Strike (Chain Offline — ATM Estimate):</b>\n"
             f"• <b>Contract:</b> <code>{html.escape(asset['name'])} {_format_strike_num(atm)} {side}</code> (Nearest Expiry)\n"
-            f"• <i>Live option premium unavailable right now; check broker chain for exact LTP.</i>\n\n"
+            f"• <i>Live liquid option quote unavailable; verify bid-ask spread on broker terminal.</i>\n\n"
         )
     return ""
 
@@ -796,20 +1045,23 @@ def format_telegram_html(sig: dict, asset: dict, opt: dict | None = None) -> str
     icon = "🟢" if sig["signal"] == "BUY" else "🔴"
     cur = html.escape(sig["currency"])
     mkt = MARKET_LABELS.get(sig["market"], sig["market"])
+    tfs_str = " + ".join(sig.get("timeframes") or [sig["interval"]])
+    vol_str = f" | Vol={sig['vol_ratio']}×" if sig.get("vol_ratio") else ""
     opt_block = _format_option_block(opt, asset, sig["signal"], sig["entry"])
     return (
-        f"🚨 <b>{icon} {sig['signal']} SIGNAL [{html.escape(sig['interval'])}] — {html.escape(sig['name'])}</b> 🚨\n"
+        f"🚨 <b>{icon} {sig['signal']} CALL [{html.escape(tfs_str)}] — {html.escape(sig['name'])}</b> 🚨\n"
+        f"🏅 <b>Setup Grade:</b> {html.escape(sig.get('grade', 'A'))} | <b>15m Trend:</b> {html.escape(sig.get('htf_bias', 'N/A'))}\n"
         f"🏷️ <b>Market:</b> {mkt}\n"
-        f"📡 <b>Feed:</b> {html.escape(sig['data_source'])} ({html.escape(sig['instrument'])})\n"
-        f"⏱ <b>Timeframe:</b> {html.escape(sig['interval'])} (Closed Bar) | 🕒 {html.escape(sig['timestamp_ist'])}\n\n"
+        f"📡 <b>Feed:</b> {html.escape(sig['data_source'])} | 🕒 {html.escape(sig['timestamp_ist'])}\n\n"
         f"{opt_block}"
         f"📈 <b>Underlying Spot Levels (ATR-Based):</b>\n"
         f"• <b>Spot Entry:</b> {cur}{sig['entry']:.2f}\n"
         f"• <b>Spot SL:</b> {cur}{sig['sl']:.2f} <i>(1.5× ATR | Risk: {sig['risk_pct']:.2f}%)</i>\n"
         f"• <b>Spot Target 1:</b> {cur}{sig['tp1']:.2f} <i>(R:R 1:{sig['rr_tp1']})</i>\n"
         f"• <b>Spot Target 2:</b> {cur}{sig['tp2']:.2f} <i>(R:R 1:{sig['rr_tp2']})</i>\n\n"
-        f"📊 <b>Confluence:</b> EMA21/50/200 aligned | RSI(14)={sig['rsi']} | ADX(14)={sig['adx']} | ATR(14)={sig['atr']}\n\n"
-        f"⚠️ <i>For educational &amp; research purposes only. Not SEBI/SEC-registered investment advice.</i>"
+        f"📊 <b>Confluence:</b> EMA21/50/200 aligned | RSI(14)={sig['rsi']} | ADX(14)={sig['adx']}{vol_str}\n"
+        f"🔔 <i>Live T1 / T2 / SL updates will be posted as replies to this message.</i>\n\n"
+        f"⚠️ <i>Educational &amp; research alert only. Not SEBI/SEC-registered investment advice. Manage position sizing responsibly.</i>"
     )
 
 
@@ -829,69 +1081,165 @@ def format_test_telegram_html(
     opt_block = _format_option_block(opt, asset, "BUY", close)
     tf_list = ", ".join(TIMEFRAMES)
     return (
-        f"🧪 <b>TEST CALL — {html.escape(asset['name'])} (Multi-TF + Options Verified)</b> 🧪\n"
+        f"🧪 <b>SYSTEM CHECK — {html.escape(asset['name'])} (Premium Bot Verified)</b> 🧪\n"
         f"📡 <b>Feed:</b> {html.escape(data_source)} | ⏱ <b>Sample TF:</b> {html.escape(tf)} | 🕒 {html.escape(bar_ts.strftime('%Y-%m-%d %H:%M IST'))}\n"
-        f"🧭 <b>Active Timeframes:</b> {html.escape(tf_list)}\n"
-        f"🌐 <b>Active Watchlist:</b> {len(WATCHLIST)} symbols (India Equities, Commodities, US Stocks)\n\n"
+        f"🧭 <b>Timeframes:</b> {html.escape(tf_list)} (15m HTF Aligned + Auto-Merge)\n"
+        f"🛡️ <b>Guardrails:</b> {SIGNAL_COOLDOWN_MINUTES}m Cooldown | Max Spread {int(MAX_BID_ASK_SPREAD_PCT*100)}% | Live T1/T2/SL Tracking\n\n"
         f"{opt_block}"
         f"📈 <b>Sample Underlying Spot Levels ({html.escape(tf)}):</b>\n"
         f"• <b>Close:</b> {cur}{close:.2f} | <b>SL:</b> {cur}{close - risk:.2f} ({risk_pct:.2f}%)\n"
         f"• <b>TP1:</b> {cur}{close + risk * RR_TP1:.2f} | <b>TP2:</b> {cur}{close + risk * RR_TP2:.2f}\n"
         f"📊 <b>Indicators:</b> RSI(14)={rsi:.1f} | ADX(14)={adx:.1f} | ATR(14)={atr:.2f}\n"
-        f"⚠️ <i>Test message only — NOT a live trade signal.</i>"
+        f"⚠️ <i>System test message only — NOT a live trade signal.</i>"
     )
 
 
-def send_telegram_alert(message_html: str) -> None:
+def send_telegram_alert(
+    message_html: str,
+    *,
+    reply_to_message_id: int | None = None,
+    chat_id_override: str | None = None,
+) -> int | None:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    chat_id = (chat_id_override or os.getenv("TELEGRAM_CHAT_ID", "")).strip()
     if not token or not chat_id:
         raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID environment variable.")
 
-    resp = requests.post(
+    payload: dict = {
+        "chat_id": chat_id,
+        "text": message_html,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if reply_to_message_id:
+        payload["reply_to_message_id"] = reply_to_message_id
+        payload["allow_sending_without_reply"] = True
+
+    resp = _request_with_retry(
+        "POST",
         f"https://api.telegram.org/bot{token}/sendMessage",
-        json={
-            "chat_id": chat_id,
-            "text": message_html,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-        },
+        json_body=payload,
         timeout=15,
     )
     resp.raise_for_status()
     data = resp.json()
     if not data.get("ok"):
         raise RuntimeError(f"Telegram API error: {data}")
+    return (data.get("result") or {}).get("message_id")
 
 
-def scan_once(state: dict[str, str], ignore_hours: bool = False) -> bool:
-    """Scan all currently open markets across 1m, 3m, 5m, 15m. Return True if any new signal was sent."""
+def _merge_multi_tf_signals(signals: list[dict]) -> dict:
+    """When multiple timeframes fire the same direction on one cycle, merge into 1 clean alert."""
+    # Prefer the highest timeframe's ATR/SL/TP levels (cleaner structure, less noise)
+    primary = max(signals, key=lambda s: TF_PRIORITY.get(s["interval"], 0))
+    merged = dict(primary)
+    merged["timeframes"] = sorted({s["interval"] for s in signals}, key=lambda t: TF_PRIORITY.get(t, 0))
+    if len(merged["timeframes"]) >= 2:
+        merged["grade"] = "A+ (Multi-TF Confluence)"
+    return merged
+
+
+def scan_once(state: dict, ignore_hours: bool = False) -> bool:
+    """Scan open markets across 1m/3m/5m/15m, track open trades, and send merged high-trust calls."""
     changed = False
     active_assets = [a for a in WATCHLIST if ignore_hours or is_market_open(a["market"])]
     if not active_assets:
         print("All markets (India, Commodities, US) are currently closed.")
         return False
 
+    last_signals = state.setdefault("last_signals", {})
+    open_trades = state.setdefault("open_trades", {})
+
     for asset in active_assets:
         try:
-            tf_data = fetch_multi_tf_ohlcv(asset, TIMEFRAMES)
+            tf_data = fetch_multi_tf_ohlcv(asset, TIMEFRAMES, state=state)
+            if not tf_data:
+                continue
+
+            # 1. Update any open trade lifecycle (T1 / T2 / SL / EOD) using fastest available closed bar
+            fastest_tf = "1m" if "1m" in tf_data else next(iter(tf_data))
+            if check_open_trade_lifecycle(asset, tf_data[fastest_tf][0], state):
+                changed = True
+
+            # 2. Compute 15m HTF bias for higher-trust filtering
+            htf_bias = None
+            if "15m" in tf_data:
+                htf_enriched = compute_indicators(tf_data["15m"][0])
+                htf_bias = get_htf_bias(htf_enriched)
+
+            # 3. Evaluate all configured timeframes and collect fresh, non-duplicate signals
+            triggered: list[dict] = []
             for tf in TIMEFRAMES:
                 if tf not in tf_data:
                     continue
                 raw_df, src = tf_data[tf]
                 enriched = compute_indicators(raw_df)
-                sig = evaluate_closed_candle(asset, enriched, src, tf)
+                sig = evaluate_closed_candle(
+                    asset,
+                    enriched,
+                    src,
+                    tf,
+                    htf_bias=htf_bias,
+                    ignore_freshness=ignore_hours,
+                )
                 if not sig:
                     continue
-                if state.get(sig["state_key"]) == sig["signature"]:
+                if last_signals.get(sig["state_key"]) == sig["signature"]:
                     print(f"[{asset['name']} | {tf}] Duplicate signal suppressed.")
                     continue
-                opt = select_best_option(asset, sig["signal"], sig["entry"], sig["risk_points"], sig["risk_pct"])
-                send_telegram_alert(format_telegram_html(sig, asset, opt))
-                state[sig["state_key"]] = sig["signature"]
-                changed = True
-                opt_info = f" | Strike: {opt['contract']} @ {opt['opt_entry']}" if opt else ""
-                print(f"[{asset['name']} | {tf}] Sent {sig['signal']} alert{opt_info} ({sig['signature']}).")
+                triggered.append(sig)
+
+            if not triggered:
+                continue
+
+            # Group by direction (if conflicting directions somehow appear, skip both to protect members)
+            directions = {s["signal"] for s in triggered}
+            if len(directions) > 1:
+                print(f"[{asset['name']}] Conflicting signals across timeframes — skipped for safety.")
+                continue
+
+            merged_sig = _merge_multi_tf_signals(triggered)
+            direction_str = merged_sig["signal"]
+
+            # Skip if this asset already has an open trade in the same direction or is on cooldown
+            existing_trade = open_trades.get(asset["name"])
+            if existing_trade and existing_trade.get("signal") == direction_str:
+                print(f"[{asset['name']}] Already tracking an open {direction_str} trade — suppressed.")
+                continue
+            if is_on_cooldown(state, asset["name"], direction_str):
+                print(f"[{asset['name']}] On {SIGNAL_COOLDOWN_MINUTES}m cooldown for {direction_str} — suppressed.")
+                continue
+
+            opt = select_best_option(
+                asset,
+                direction_str,
+                merged_sig["entry"],
+                merged_sig["risk_points"],
+                merged_sig["risk_pct"],
+            )
+            msg_id = send_telegram_alert(format_telegram_html(merged_sig, asset, opt))
+
+            for s in triggered:
+                last_signals[s["state_key"]] = s["signature"]
+            mark_cooldown(state, asset["name"], direction_str)
+            open_trades[asset["name"]] = {
+                "signal": direction_str,
+                "entry": merged_sig["entry"],
+                "sl": merged_sig["sl"],
+                "tp1": merged_sig["tp1"],
+                "tp2": merged_sig["tp2"],
+                "rr_tp1": merged_sig["rr_tp1"],
+                "rr_tp2": merged_sig["rr_tp2"],
+                "currency": merged_sig["currency"],
+                "contract": opt["contract"] if opt else "",
+                "message_id": msg_id,
+                "tp1_hit": False,
+                "opened_at": datetime.now(IST).isoformat(),
+            }
+            changed = True
+            tfs_label = "+".join(merged_sig["timeframes"])
+            opt_info = f" | Strike: {opt['contract']} @ {opt['opt_entry']}" if opt else ""
+            print(f"[{asset['name']} | {tfs_label}] Sent {direction_str} ({merged_sig['grade']}){opt_info}.")
         except Exception as exc:
             print(f"[{asset['name']}] Error: {exc}", file=sys.stderr)
     return changed
@@ -899,9 +1247,9 @@ def scan_once(state: dict[str, str], ignore_hours: bool = False) -> bool:
 
 def main() -> None:
     load_local_env()
-    parser = argparse.ArgumentParser(description="Multi-Asset, Multi-TF (1m/3m/5m/15m) Options Signal Bot.")
+    parser = argparse.ArgumentParser(description="Reliable Multi-Asset, Multi-TF Options Signal Bot.")
     parser.add_argument("--ignore-hours", action="store_true", help="Scan all markets even when closed.")
-    parser.add_argument("--test-alert", action="store_true", help="Send one live-data test alert (with best option strike) to Telegram.")
+    parser.add_argument("--test-alert", action="store_true", help="Send one live-data system check alert to Telegram.")
     parser.add_argument(
         "--loop-minutes",
         type=int,
@@ -912,11 +1260,12 @@ def main() -> None:
 
     send_test = args.test_alert or os.getenv("SEND_TEST_ALERT", "false").strip().lower() == "true"
     ignore_hours = send_test or args.ignore_hours or os.getenv("IGNORE_MARKET_HOURS", "false").strip().lower() == "true"
+    state = load_bot_state()
 
     if send_test:
         first_asset = WATCHLIST[0]
         sample_tf = "5m" if "5m" in TIMEFRAMES else TIMEFRAMES[0]
-        tf_data = fetch_multi_tf_ohlcv(first_asset, [sample_tf])
+        tf_data = fetch_multi_tf_ohlcv(first_asset, [sample_tf], state=state)
         if sample_tf not in tf_data:
             raise RuntimeError(f"Could not fetch {sample_tf} candles for {first_asset['name']}.")
         raw_df, src = tf_data[sample_tf]
@@ -927,10 +1276,9 @@ def main() -> None:
         risk_pct = (risk / close) * 100.0 if close > 0 else 0.0
         opt = select_best_option(first_asset, "BUY", close, risk, risk_pct)
         send_telegram_alert(format_test_telegram_html(first_asset, enriched, src, sample_tf, opt))
-        print(f"Sent TEST Telegram alert for {first_asset['name']} ({sample_tf}) via {src} (option={'found' if opt else 'fallback'}).")
+        print(f"Sent SYSTEM CHECK Telegram alert for {first_asset['name']} ({sample_tf}) via {src}.")
         return
 
-    state = load_signal_state()
     cycles = max(1, args.loop_minutes)
     any_changed = False
 
@@ -941,7 +1289,7 @@ def main() -> None:
             f"({datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S IST')}) ---"
         )
         if scan_once(state, ignore_hours=ignore_hours):
-            save_signal_state(state)
+            save_bot_state(state)
             any_changed = True
         if cycle < cycles:
             elapsed = time.monotonic() - started
@@ -949,7 +1297,7 @@ def main() -> None:
             time.sleep(sleep_sec)
 
     if any_changed:
-        save_signal_state(state)
+        save_bot_state(state)
 
 
 if __name__ == "__main__":
