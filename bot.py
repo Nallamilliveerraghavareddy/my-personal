@@ -1,17 +1,19 @@
 """Institutional-Grade Multi-Asset, Multi-TF (1m/3m/5m/15m) Options Signal Bot.
 
+Dual-Engine Signal Architecture (100% Zero-Repainting Closed Candles):
+1. EMA 21/50/200 Confluence Engine: EMA 21/50/200 + RSI(14) + ADX(14) > 25 + 1.5x ATR SL / 1:1.5 T1 / 1:2.5 T2.
+2. Indicator Lab Pro v7 Engine (Exact TradingView Pine Script v5 Chart Match):
+   EMA 14/50/75 + RSI(12) + ADX(12) > 20 + Session VWAP + Candle Body >= 45% + EMA14 Pullback +
+   5-Factor Confidence Score (0-100%) + 2.35x ATR SL / 0.6x T1 / 1.4x T2 + 1-ITM Strike.
+
 Built for high reliability and transparent tracking in Telegram groups:
 - Multi-Market: Indian Equities/Index (Upstox v3 + v2 Live Option Chain), Commodities (Yahoo + GLD/SLV/USO
   options), and US Equities/ETF (Yahoo + live option chains).
-- Multi-Timeframe (1m, 3m, 5m, 15m): Strict zero-repainting closed candles, HTF trend alignment filter
-  (lower TFs must agree with 15m trend), volume surge confirmation, and automatic merging when multiple TFs
-  fire on the same asset in the same cycle (zero spam).
-- Best Option Strike & Targets: Selects liquid ~0.55 Delta Call/Put strikes (auto-rolling 0-DTE expiries,
+- Multi-Timeframe (1m, 3m, 5m, 15m): HTF 15m trend alignment, auto-merging across TFs/strategies (zero spam).
+- Best Option Strike & Targets: Selects liquid ~0.55-0.60 Delta Call/Put strikes (auto-rolling 0-DTE expiries,
   rejecting wide illiquid spreads > 6%) with Delta-Gamma projected Option Entry, SL, Target 1, and Target 2.
 - Live Trade Lifecycle Tracking: Automatically replies to the original Telegram call when Target 1 hits
   (trailing SL to breakeven), Target 2 hits, Stop-Loss hits, or EOD square-off occurs.
-- Fault Tolerance: HTTP retries with backoff, stale-candle rejection, per-asset cooldowns, atomic state
-  persistence (bot_state.json), and optional ADMIN_CHAT_ID health alerts on Upstox auth errors.
 """
 
 from __future__ import annotations
@@ -48,7 +50,7 @@ TIMEFRAMES: list[str] = [
 ]
 
 WATCHLIST: list[dict] = [
-    # --- Indian Index & NSE Equities (Upstox v3 candles + Upstox v2 live option chain) ---
+    # --- All Major Indian F&O Indices (Upstox v3 candles + dynamic /v2/option/contract expiry discovery) ---
     {
         "name": "NIFTY 50",
         "market": "IN_EQUITY",
@@ -60,79 +62,69 @@ WATCHLIST: list[dict] = [
         "has_volume": False,
     },
     {
-        "name": "RELIANCE",
+        "name": "BANK NIFTY",
         "market": "IN_EQUITY",
         "currency": "₹",
-        "upstox_key": "NSE_EQ|INE002A01018",
-        "yf_ticker": "RELIANCE.NS",
+        "upstox_key": "NSE_INDEX|Nifty Bank",
+        "yf_ticker": "^NSEBANK",
         "option_cycle": "monthly",
-        "strike_step": 20,
-        "has_volume": True,
+        "strike_step": 100,
+        "has_volume": False,
     },
     {
-        "name": "HDFCBANK",
+        "name": "FIN NIFTY",
         "market": "IN_EQUITY",
         "currency": "₹",
-        "upstox_key": "NSE_EQ|INE040A01034",
-        "yf_ticker": "HDFCBANK.NS",
-        "option_cycle": "monthly",
-        "strike_step": 20,
-        "has_volume": True,
-    },
-    {
-        "name": "ICICIBANK",
-        "market": "IN_EQUITY",
-        "currency": "₹",
-        "upstox_key": "NSE_EQ|INE090A01021",
-        "yf_ticker": "ICICIBANK.NS",
-        "option_cycle": "monthly",
-        "strike_step": 20,
-        "has_volume": True,
-    },
-    {
-        "name": "TCS",
-        "market": "IN_EQUITY",
-        "currency": "₹",
-        "upstox_key": "NSE_EQ|INE467B01029",
-        "yf_ticker": "TCS.NS",
+        "upstox_key": "NSE_INDEX|Nifty Fin Service",
+        "yf_ticker": "NIFTY_FIN_SERVICE.NS",
         "option_cycle": "monthly",
         "strike_step": 50,
-        "has_volume": True,
+        "has_volume": False,
     },
+    {
+        "name": "MIDCAP NIFTY",
+        "market": "IN_EQUITY",
+        "currency": "₹",
+        "upstox_key": "NSE_INDEX|NIFTY MID SELECT",
+        "yf_ticker": "NIFTY_MID_SELECT.NS",
+        "option_cycle": "monthly",
+        "strike_step": 25,
+        "has_volume": False,
+    },
+    {
+        "name": "SENSEX",
+        "market": "IN_EQUITY",
+        "currency": "₹",
+        "upstox_key": "BSE_INDEX|SENSEX",
+        "yf_ticker": "^BSESN",
+        "option_cycle": "weekly",
+        "strike_step": 100,
+        "has_volume": False,
+    },
+    # --- Top Liquid NSE F&O Equity Stocks (Auto-identified Monthly Expiries via Upstox) ---
+    {"name": "RELIANCE", "market": "IN_EQUITY", "currency": "₹", "upstox_key": "NSE_EQ|INE002A01018", "yf_ticker": "RELIANCE.NS", "option_cycle": "monthly", "strike_step": 20, "has_volume": True},
+    {"name": "HDFCBANK", "market": "IN_EQUITY", "currency": "₹", "upstox_key": "NSE_EQ|INE040A01034", "yf_ticker": "HDFCBANK.NS", "option_cycle": "monthly", "strike_step": 20, "has_volume": True},
+    {"name": "ICICIBANK", "market": "IN_EQUITY", "currency": "₹", "upstox_key": "NSE_EQ|INE090A01021", "yf_ticker": "ICICIBANK.NS", "option_cycle": "monthly", "strike_step": 20, "has_volume": True},
+    {"name": "TCS", "market": "IN_EQUITY", "currency": "₹", "upstox_key": "NSE_EQ|INE467B01029", "yf_ticker": "TCS.NS", "option_cycle": "monthly", "strike_step": 50, "has_volume": True},
+    {"name": "INFY", "market": "IN_EQUITY", "currency": "₹", "upstox_key": "NSE_EQ|INE009A01021", "yf_ticker": "INFY.NS", "option_cycle": "monthly", "strike_step": 20, "has_volume": True},
+    {"name": "SBIN", "market": "IN_EQUITY", "currency": "₹", "upstox_key": "NSE_EQ|INE062A01020", "yf_ticker": "SBIN.NS", "option_cycle": "monthly", "strike_step": 10, "has_volume": True},
+    {"name": "AXISBANK", "market": "IN_EQUITY", "currency": "₹", "upstox_key": "NSE_EQ|INE238A01034", "yf_ticker": "AXISBANK.NS", "option_cycle": "monthly", "strike_step": 10, "has_volume": True},
+    {"name": "KOTAKBANK", "market": "IN_EQUITY", "currency": "₹", "upstox_key": "NSE_EQ|INE237A01028", "yf_ticker": "KOTAKBANK.NS", "option_cycle": "monthly", "strike_step": 20, "has_volume": True},
+    {"name": "LT", "market": "IN_EQUITY", "currency": "₹", "upstox_key": "NSE_EQ|INE018A01030", "yf_ticker": "LT.NS", "option_cycle": "monthly", "strike_step": 50, "has_volume": True},
+    {"name": "BHARTIARTL", "market": "IN_EQUITY", "currency": "₹", "upstox_key": "NSE_EQ|INE397D01024", "yf_ticker": "BHARTIARTL.NS", "option_cycle": "monthly", "strike_step": 20, "has_volume": True},
+    {"name": "BAJFINANCE", "market": "IN_EQUITY", "currency": "₹", "upstox_key": "NSE_EQ|INE296A01024", "yf_ticker": "BAJFINANCE.NS", "option_cycle": "monthly", "strike_step": 100, "has_volume": True},
+    {"name": "M&M", "market": "IN_EQUITY", "currency": "₹", "upstox_key": "NSE_EQ|INE101A01026", "yf_ticker": "M&M.NS", "option_cycle": "monthly", "strike_step": 50, "has_volume": True},
     # --- Commodities (Futures signals + liquid ETF options via GLD/SLV/USO) ---
-    {
-        "name": "GOLD",
-        "market": "COMMODITY",
-        "currency": "$",
-        "upstox_key": "",
-        "yf_ticker": "GC=F",
-        "option_yf_ticker": "GLD",
-        "has_volume": True,
-    },
-    {
-        "name": "SILVER",
-        "market": "COMMODITY",
-        "currency": "$",
-        "upstox_key": "",
-        "yf_ticker": "SI=F",
-        "option_yf_ticker": "SLV",
-        "has_volume": True,
-    },
-    {
-        "name": "CRUDE OIL",
-        "market": "COMMODITY",
-        "currency": "$",
-        "upstox_key": "",
-        "yf_ticker": "CL=F",
-        "option_yf_ticker": "USO",
-        "has_volume": True,
-    },
-    # --- US Equities & ETF (NYSE / NASDAQ hours + Yahoo live option chains) ---
+    {"name": "GOLD", "market": "COMMODITY", "currency": "$", "upstox_key": "", "yf_ticker": "GC=F", "option_yf_ticker": "GLD", "has_volume": True},
+    {"name": "SILVER", "market": "COMMODITY", "currency": "$", "upstox_key": "", "yf_ticker": "SI=F", "option_yf_ticker": "SLV", "has_volume": True},
+    {"name": "CRUDE OIL", "market": "COMMODITY", "currency": "$", "upstox_key": "", "yf_ticker": "CL=F", "option_yf_ticker": "USO", "has_volume": True},
+    # --- US Indices & Equities (NYSE / NASDAQ hours + Yahoo live option chains) ---
+    {"name": "SPY (S&P 500)", "market": "US_EQUITY", "currency": "$", "upstox_key": "", "yf_ticker": "SPY", "has_volume": True},
+    {"name": "QQQ (NASDAQ)", "market": "US_EQUITY", "currency": "$", "upstox_key": "", "yf_ticker": "QQQ", "has_volume": True},
     {"name": "AAPL", "market": "US_EQUITY", "currency": "$", "upstox_key": "", "yf_ticker": "AAPL", "has_volume": True},
     {"name": "NVDA", "market": "US_EQUITY", "currency": "$", "upstox_key": "", "yf_ticker": "NVDA", "has_volume": True},
     {"name": "TSLA", "market": "US_EQUITY", "currency": "$", "upstox_key": "", "yf_ticker": "TSLA", "has_volume": True},
     {"name": "MSFT", "market": "US_EQUITY", "currency": "$", "upstox_key": "", "yf_ticker": "MSFT", "has_volume": True},
-    {"name": "QQQ (NASDAQ)", "market": "US_EQUITY", "currency": "$", "upstox_key": "", "yf_ticker": "QQQ", "has_volume": True},
 ]
 
 INTERVAL_MAP: dict[str, tuple[str, int, int]] = {
@@ -155,7 +147,7 @@ RESAMPLE_RULES: dict[str, tuple[str, str, int]] = {
 
 TF_PRIORITY = {"1m": 1, "3m": 2, "5m": 3, "15m": 4, "30m": 5, "1h": 6}
 
-# Strategy & Trust Guardrails
+# Engine 1: EMA 21/50/200 Confluence Parameters
 EMA_FAST = 21
 EMA_SLOW = 50
 EMA_TREND = 200
@@ -165,16 +157,28 @@ ATR_LEN = 14
 
 ADX_MIN = 25.0
 ADX_STRONG = 30.0
-VOL_SURGE_MULT = 1.05       # Require closed bar volume >= 1.05x 20-bar avg (when volume exists)
+VOL_SURGE_MULT = 1.05
 ATR_SL_MULT = 1.5
 RR_TP1 = 1.5
 RR_TP2 = 2.5
+
+# Engine 2: Indicator Lab Pro v7 Parameters (Exact Pine Script v5 Match)
+ILP_FAST = 14
+ILP_SLOW = 50
+ILP_TREND = 75
+ILP_LEN = 12
+ILP_ADX_MIN = 20.0
+ILP_BODY_MIN = 0.45
+ILP_ATR_SL_MULT = 2.35
+ILP_RR_TP1 = 0.6
+ILP_RR_TP2 = 1.4
+ILP_OPT_DELTA = 0.60
 
 SIGNAL_COOLDOWN_MINUTES = int(os.getenv("SIGNAL_COOLDOWN_MINUTES", "15"))
 REQUIRE_HTF_ALIGNMENT = os.getenv("REQUIRE_HTF_ALIGNMENT", "true").strip().lower() == "true"
 
 # Option Strike Selection Parameters
-TARGET_DELTA = 0.55
+TARGET_DELTA = 0.58            # 1-ITM / ATM balance (~0.55-0.60 Delta)
 MIN_ABS_DELTA = 0.38
 MAX_ABS_DELTA = 0.72
 MAX_BID_ASK_SPREAD_PCT = 0.06  # Reject illiquid strikes with >6% bid-ask spread
@@ -187,7 +191,6 @@ UPSTOX_BASE = "https://api.upstox.com"
 
 
 def load_local_env() -> None:
-    """Load local .env when running on Mac/server (GitHub Actions injects Secrets via env)."""
     env_path = Path(__file__).resolve().parent / ".env"
     if not env_path.exists():
         return
@@ -214,7 +217,6 @@ def _request_with_retry(
     timeout: int = 20,
     retries: int = 3,
 ) -> requests.Response:
-    """Execute an HTTP request with exponential backoff on transient 429/5xx/network errors."""
     last_exc: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
@@ -238,7 +240,6 @@ def _request_with_retry(
 
 
 def notify_admin_once_daily(state: dict, alert_key: str, text_html: str) -> None:
-    """Send operational error alerts (e.g. expired Upstox token) to ADMIN_CHAT_ID at most once/day."""
     admin_chat = os.getenv("ADMIN_CHAT_ID", "").strip()
     if not admin_chat:
         return
@@ -271,7 +272,6 @@ def is_market_open(market: str, now_utc: datetime | None = None) -> bool:
 
 
 def is_eod_squareoff_window(market: str, now_utc: datetime | None = None) -> bool:
-    """Return True near market close so open intraday calls are cleanly closed out."""
     now = now_utc or datetime.now(IST)
     if market == "IN_EQUITY":
         dt = now.astimezone(IST)
@@ -370,7 +370,7 @@ def fetch_ohlcv_upstox(instrument_key: str, interval: str, state: dict | None = 
     for row in raw_rows:
         ts = pd.Timestamp(row[0]).tz_convert(IST)
         if ts.to_pydatetime() + timedelta(seconds=bar_seconds + 5) > now_ist:
-            continue  # Exclude forming candle
+            continue
         records.append(
             {
                 "ts": ts,
@@ -396,7 +396,7 @@ def fetch_ohlcv_yfinance(ticker: str, interval: str) -> pd.DataFrame:
         df.columns = [col[0] for col in df.columns]
     df = df.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]].dropna()
     df.index = df.index.tz_localize("UTC").tz_convert(IST) if df.index.tz is None else df.index.tz_convert(IST)
-    return df.iloc[:-1] if len(df) > 1 else df  # Drop forming bar
+    return df.iloc[:-1] if len(df) > 1 else df
 
 
 def fetch_base_ohlcv(asset: dict, base_tf: str, state: dict | None = None) -> tuple[pd.DataFrame, str]:
@@ -426,15 +426,13 @@ def resample_closed_bars(df: pd.DataFrame, rule: str, bar_seconds: int, now_ist:
 
 
 def is_bar_fresh(bar_ts: pd.Timestamp, bar_seconds: int, now_ist: datetime | None = None) -> bool:
-    """Reject stale candles during live sessions so the group never gets delayed/old signals."""
     now = now_ist or datetime.now(IST)
     age_seconds = (now - bar_ts.to_pydatetime()).total_seconds()
-    max_allowed = max(bar_seconds * 4, 1200)  # At most 4 bars or 20 minutes old
+    max_allowed = max(bar_seconds * 4, 1200)
     return 0 <= age_seconds <= max_allowed
 
 
 def fetch_multi_tf_ohlcv(asset: dict, timeframes: list[str], state: dict | None = None) -> dict[str, tuple[pd.DataFrame, str]]:
-    """Fetch only minimal base intervals (1m & 5m) and derive all requested timeframes + 15m HTF."""
     tfs_to_build = list(dict.fromkeys(list(timeframes) + (["15m"] if REQUIRE_HTF_ALIGNMENT else [])))
     base_needed = sorted({RESAMPLE_RULES[tf][0] for tf in tfs_to_build if tf in RESAMPLE_RULES})
     base_cache: dict[str, tuple[pd.DataFrame, str]] = {}
@@ -460,10 +458,48 @@ def fetch_multi_tf_ohlcv(asset: dict, timeframes: list[str], state: dict | None 
 
 
 # =============================================================================
-# Indicator Computation, HTF Alignment & Confluence Strategy
+# Indicator Computation (Engine 1: EMA Confluence + Engine 2: Indicator Lab Pro v7)
 # =============================================================================
+def _wilder_rsi(close: pd.Series, length: int) -> pd.Series:
+    delta = close.diff()
+    gain = delta.clip(lower=0.0).ewm(alpha=1 / length, adjust=False).mean()
+    loss = (-delta.clip(upper=0.0)).ewm(alpha=1 / length, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    rsi = 100.0 - (100.0 / (1.0 + rs))
+    return rsi.where(loss != 0, np.where(gain > 0, 100.0, 50.0)).fillna(50.0)
+
+
+def _wilder_atr_adx(high: pd.Series, low: pd.Series, close: pd.Series, length: int) -> tuple[pd.Series, pd.Series]:
+    prev_close = close.shift(1)
+    tr = pd.concat([high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1 / length, adjust=False).mean()
+    up_move = high.diff().fillna(0.0)
+    down_move = (-low.diff()).fillna(0.0)
+    plus_dm = pd.Series(np.where((up_move > down_move) & (up_move > 0), up_move, 0.0), index=high.index)
+    minus_dm = pd.Series(np.where((down_move > up_move) & (down_move > 0), down_move, 0.0), index=high.index)
+    tr_rma = atr.replace(0, np.nan)
+    pdi = 100.0 * plus_dm.ewm(alpha=1 / length, adjust=False).mean() / tr_rma
+    mdi = 100.0 * minus_dm.ewm(alpha=1 / length, adjust=False).mean() / tr_rma
+    dx = 100.0 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
+    adx = dx.ewm(alpha=1 / length, adjust=False).mean()
+    return atr, adx
+
+
+def _session_vwap(df: pd.DataFrame) -> pd.Series:
+    """Exact Pine Script v5 daily-reset Session VWAP (uses volume if > 0 else 1.0)."""
+    hlc3 = (df["high"] + df["low"] + df["close"]) / 3.0
+    vol = df["volume"].where(df["volume"] > 0, 1.0)
+    day_key = df.index.tz_convert(IST).date if df.index.tz is not None else df.index.date
+    pv = (hlc3 * vol).groupby(day_key).cumsum()
+    vv = vol.groupby(day_key).cumsum()
+    return pv / vv.replace(0, np.nan)
+
+
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    """Compute indicators for BOTH Engine 1 (EMA 21/50/200) and Engine 2 (Indicator Lab Pro v7)."""
     data = df.copy()
+
+    # Engine 1: EMA 21 / 50 / 200, RSI(14), ATR(14), ADX(14)
     if ta is not None:
         data["ema21"] = ta.ema(data["close"], length=EMA_FAST)
         data["ema50"] = ta.ema(data["close"], length=EMA_SLOW)
@@ -477,36 +513,22 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
         data["ema21"] = data["close"].ewm(span=EMA_FAST, adjust=False).mean()
         data["ema50"] = data["close"].ewm(span=EMA_SLOW, adjust=False).mean()
         data["ema200"] = data["close"].ewm(span=EMA_TREND, adjust=False).mean()
+        data["rsi"] = _wilder_rsi(data["close"], RSI_LEN)
+        data["atr"], data["adx"] = _wilder_atr_adx(data["high"], data["low"], data["close"], ADX_LEN)
 
-        delta = data["close"].diff()
-        gain = delta.clip(lower=0.0).ewm(alpha=1 / RSI_LEN, adjust=False).mean()
-        loss = (-delta.clip(upper=0.0)).ewm(alpha=1 / RSI_LEN, adjust=False).mean()
-        rs = gain / loss.replace(0, np.nan)
-        rsi = 100.0 - (100.0 / (1.0 + rs))
-        data["rsi"] = rsi.where(loss != 0, np.where(gain > 0, 100.0, 50.0)).fillna(50.0)
-
-        prev_close = data["close"].shift(1)
-        tr = pd.concat(
-            [data["high"] - data["low"], (data["high"] - prev_close).abs(), (data["low"] - prev_close).abs()],
-            axis=1,
-        ).max(axis=1)
-        data["atr"] = tr.ewm(alpha=1 / ATR_LEN, adjust=False).mean()
-
-        up_move, down_move = data["high"].diff(), -data["low"].diff()
-        plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
-        minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
-        atr_smooth = tr.ewm(alpha=1 / ADX_LEN, adjust=False).mean().replace(0, np.nan)
-        plus_di = 100.0 * pd.Series(plus_dm, index=data.index).ewm(alpha=1 / ADX_LEN, adjust=False).mean() / atr_smooth
-        minus_di = 100.0 * pd.Series(minus_dm, index=data.index).ewm(alpha=1 / ADX_LEN, adjust=False).mean() / atr_smooth
-        dx = 100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
-        data["adx"] = dx.ewm(alpha=1 / ADX_LEN, adjust=False).mean()
+    # Engine 2: Indicator Lab Pro v7 (Exact Pine Script v5 math: EMA 14/50/75, RSI 12, ATR 12, ADX 12, VWAP)
+    data["ilp_fast"] = data["close"].ewm(span=ILP_FAST, adjust=False).mean()
+    data["ilp_slow"] = data["ema50"]
+    data["ilp_trend"] = data["close"].ewm(span=ILP_TREND, adjust=False).mean()
+    data["ilp_rsi"] = _wilder_rsi(data["close"], ILP_LEN)
+    data["ilp_atr"], data["ilp_adx"] = _wilder_atr_adx(data["high"], data["low"], data["close"], ILP_LEN)
+    data["vwap"] = _session_vwap(data)
 
     data["vol_sma20"] = data["volume"].rolling(20, min_periods=5).mean()
-    return data.dropna(subset=["ema21", "ema50", "ema200", "rsi", "atr", "adx"])
+    return data.dropna(subset=["ema21", "ema50", "ema200", "rsi", "atr", "adx", "ilp_fast", "ilp_trend", "ilp_rsi", "ilp_atr", "ilp_adx", "vwap"])
 
 
 def get_htf_bias(htf_df: pd.DataFrame | None) -> str | None:
-    """Return 'BUY' if 15m close > EMA50 and EMA21 >= EMA50, 'SELL' if opposite, else None."""
     if htf_df is None or len(htf_df) < 2:
         return None
     bar = htf_df.iloc[-1]
@@ -526,6 +548,7 @@ def evaluate_closed_candle(
     htf_bias: str | None = None,
     ignore_freshness: bool = False,
 ) -> dict | None:
+    """Engine 1: EMA 21/50/200 + RSI(14) + ADX(14) > 25 Confluence Strategy."""
     if len(df) < 2:
         return None
 
@@ -558,17 +581,14 @@ def evaluate_closed_candle(
     else:
         return None
 
-    # Higher-timeframe alignment guardrail for fast timeframes (1m, 3m, 5m)
     if REQUIRE_HTF_ALIGNMENT and timeframe in ("1m", "3m", "5m") and htf_bias and htf_bias != signal_type:
-        print(f"[{asset['name']} | {timeframe}] Filtered {signal_type}: conflicts with 15m HTF bias ({htf_bias}).")
+        print(f"[{asset['name']} | {timeframe}] Filtered EMA {signal_type}: conflicts with 15m HTF bias ({htf_bias}).")
         return None
 
-    # Volume confirmation guardrail for equities/commodities with reliable volume
     if vol_ratio is not None and vol_ratio < VOL_SURGE_MULT:
-        print(f"[{asset['name']} | {timeframe}] Filtered {signal_type}: weak volume ({vol_ratio:.2f}x avg).")
+        print(f"[{asset['name']} | {timeframe}] Filtered EMA {signal_type}: weak volume ({vol_ratio:.2f}x avg).")
         return None
 
-    # Transparent confidence grade
     is_a_plus = (adx >= ADX_STRONG) and (htf_bias == signal_type or timeframe == "15m") and (vol_ratio is None or vol_ratio >= 1.25)
     grade = "A+ (High Conviction)" if is_a_plus else "A (Standard Confluence)"
 
@@ -579,6 +599,8 @@ def evaluate_closed_candle(
     risk_pct = (risk / close) * 100.0 if close > 0 else 0.0
 
     return {
+        "strategy": "EMA Confluence",
+        "strategies": ["EMA Confluence"],
         "name": asset["name"],
         "market": asset["market"],
         "currency": asset["currency"],
@@ -588,6 +610,7 @@ def evaluate_closed_candle(
         "timeframes": [timeframe],
         "signal": signal_type,
         "grade": grade,
+        "chart_conf_pct": None,
         "htf_bias": htf_bias or "N/A",
         "vol_ratio": round(vol_ratio, 2) if vol_ratio is not None else None,
         "entry": round(close, 2),
@@ -596,14 +619,137 @@ def evaluate_closed_candle(
         "tp2": round(tp2, 2),
         "risk_points": round(risk, 4),
         "risk_pct": round(risk_pct, 2),
+        "sl_mult_label": f"{ATR_SL_MULT}× ATR",
         "rr_tp1": RR_TP1,
         "rr_tp2": RR_TP2,
         "rsi": round(rsi, 1),
         "adx": round(adx, 1),
         "atr": round(atr, 2),
         "timestamp_ist": bar_ts.strftime("%Y-%m-%d %H:%M IST"),
-        "state_key": f"{asset['name']}|{timeframe}",
-        "signature": f"{bar_ts.isoformat()}|{asset['name']}|{timeframe}|{signal_type}",
+        "state_key": f"{asset['name']}|EMA|{timeframe}",
+        "signature": f"{bar_ts.isoformat()}|{asset['name']}|EMA|{timeframe}|{signal_type}",
+    }
+
+
+def evaluate_ilp_v7_candle(
+    asset: dict,
+    df: pd.DataFrame,
+    data_source: str,
+    timeframe: str,
+    htf_bias: str | None = None,
+    ignore_freshness: bool = False,
+) -> dict | None:
+    """Engine 2: Exact Pine Script v5 'Indicator Lab Pro v7' pullback strategy on closed bars."""
+    if len(df) < 3:
+        return None
+
+    bar = df.iloc[-1]
+    prev = df.iloc[-2]
+    bar_ts = df.index[-1]
+    bar_seconds = RESAMPLE_RULES.get(timeframe, ("5m", "", 300))[2]
+
+    if not ignore_freshness and not is_bar_fresh(bar_ts, bar_seconds):
+        return None
+
+    op, hi, lo, cl = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"])
+    fast, slow, trend = float(bar["ilp_fast"]), float(bar["ilp_slow"]), float(bar["ilp_trend"])
+    prev_fast, prev_lo, prev_hi = float(prev["ilp_fast"]), float(prev["low"]), float(prev["high"])
+    rsi, prev_rsi = float(bar["ilp_rsi"]), float(prev["ilp_rsi"])
+    adx, atr, vwap = float(bar["ilp_adx"]), float(bar["ilp_atr"]), float(bar["vwap"])
+
+    body = abs(cl - op) / (hi - lo) if hi > lo else 0.0
+
+    # Exact Pine Script session check for India (hhmm >= 960 and hhmm <= 1460 in IST); global uses market hours
+    if not ignore_freshness and asset["market"] == "IN_EQUITY":
+        bar_ist = bar_ts.tz_convert(IST) if bar_ts.tz is not None else bar_ts
+        hhmm = bar_ist.hour * 100 + bar_ist.minute
+        if not (960 <= hhmm <= 1460):
+            return None
+
+    if not (adx > ILP_ADX_MIN and atr > 0 and body >= ILP_BODY_MIN):
+        return None
+
+    long_rule = (
+        cl > trend
+        and fast > slow
+        and (lo <= fast or prev_lo <= prev_fast)
+        and cl > fast
+        and cl > op
+        and (45.0 < rsi < 67.0)
+        and rsi > prev_rsi
+    )
+    short_rule = (
+        cl < trend
+        and fast < slow
+        and (hi >= fast or prev_hi >= prev_fast)
+        and cl < fast
+        and cl < op
+        and (32.0 < rsi < 50.0)
+        and rsi < prev_rsi
+    )
+
+    if long_rule:
+        signal_type, direction = "BUY", 1
+        conf_pct = (
+            (20 if cl > trend else 0)
+            + (20 if fast > slow else 0)
+            + (20 if cl > vwap else 0)
+            + (20 if adx > ILP_ADX_MIN else 0)
+            + (20 if body >= ILP_BODY_MIN else 0)
+        )
+    elif short_rule:
+        signal_type, direction = "SELL", -1
+        conf_pct = (
+            (20 if cl < trend else 0)
+            + (20 if fast < slow else 0)
+            + (20 if cl < vwap else 0)
+            + (20 if adx > ILP_ADX_MIN else 0)
+            + (20 if body >= ILP_BODY_MIN else 0)
+        )
+    else:
+        return None
+
+    if REQUIRE_HTF_ALIGNMENT and timeframe in ("1m", "3m", "5m") and htf_bias and htf_bias != signal_type:
+        print(f"[{asset['name']} | {timeframe}] Filtered ILP v7 {signal_type}: conflicts with 15m HTF bias ({htf_bias}).")
+        return None
+
+    risk = atr * ILP_ATR_SL_MULT
+    sl = cl - direction * risk
+    tp1 = cl + direction * risk * ILP_RR_TP1
+    tp2 = cl + direction * risk * ILP_RR_TP2
+    risk_pct = (risk / cl) * 100.0 if cl > 0 else 0.0
+
+    grade = f"A+ (Chart {conf_pct}%)" if conf_pct >= 100 else f"A (Chart {conf_pct}%)"
+    return {
+        "strategy": "Indicator Lab Pro v7",
+        "strategies": ["Indicator Lab Pro v7"],
+        "name": asset["name"],
+        "market": asset["market"],
+        "currency": asset["currency"],
+        "instrument": asset["upstox_key"] if data_source.startswith("Upstox") else asset["yf_ticker"],
+        "data_source": data_source,
+        "interval": timeframe,
+        "timeframes": [timeframe],
+        "signal": signal_type,
+        "grade": grade,
+        "chart_conf_pct": conf_pct,
+        "htf_bias": htf_bias or "N/A",
+        "vol_ratio": None,
+        "entry": round(cl, 2),
+        "sl": round(sl, 2),
+        "tp1": round(tp1, 2),
+        "tp2": round(tp2, 2),
+        "risk_points": round(risk, 4),
+        "risk_pct": round(risk_pct, 2),
+        "sl_mult_label": f"{ILP_ATR_SL_MULT}× ATR(12)",
+        "rr_tp1": ILP_RR_TP1,
+        "rr_tp2": ILP_RR_TP2,
+        "rsi": round(rsi, 1),
+        "adx": round(adx, 1),
+        "atr": round(atr, 2),
+        "timestamp_ist": bar_ts.strftime("%Y-%m-%d %H:%M IST"),
+        "state_key": f"{asset['name']}|ILPv7|{timeframe}",
+        "signature": f"{bar_ts.isoformat()}|{asset['name']}|ILPv7|{timeframe}|{signal_type}",
     }
 
 
@@ -622,7 +768,7 @@ def estimate_bs_greeks(spot: float, strike: float, dte: int, iv: float, is_call:
     t = max(dte, 1) / 365.0
     sigma = iv if 0.05 <= iv <= 3.0 else 0.25
     if spot <= 0 or strike <= 0:
-        return (0.55 if is_call else -0.55), 0.0
+        return (0.58 if is_call else -0.58), 0.0
     vol_sqrt_t = sigma * math.sqrt(t)
     d1 = (math.log(spot / strike) + (r + 0.5 * sigma * sigma) * t) / vol_sqrt_t
     delta = _norm_cdf(d1) if is_call else (_norm_cdf(d1) - 1.0)
@@ -697,6 +843,87 @@ def _format_oi(oi: float, is_india: bool) -> str:
     return str(int(oi))
 
 
+_EXPIRY_CACHE: dict[str, tuple[str, list[str]]] = {}
+
+
+def _fetch_upstox_expiries(instrument_key: str, today_ist: date) -> list[str]:
+    """Fetch and cache all active YYYY-MM-DD option expiries via Upstox /v2/option/contract."""
+    today_str = today_ist.isoformat()
+    cached = _EXPIRY_CACHE.get(instrument_key)
+    if cached and cached[0] == today_str:
+        return cached[1]
+
+    token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
+    if not token:
+        return []
+
+    resp = _request_with_retry(
+        "GET",
+        f"{UPSTOX_BASE}/v2/option/contract",
+        params={"instrument_key": instrument_key},
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        timeout=20,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    if payload.get("status") != "success":
+        raise RuntimeError(f"Upstox option contract error: {payload}")
+
+    valid_dates: set[str] = set()
+    for row in payload.get("data") or []:
+        exp_raw = str(row.get("expiry", "")).strip()[:10]
+        if not exp_raw:
+            continue
+        try:
+            exp_d = date.fromisoformat(exp_raw)
+            if exp_d >= today_ist:
+                valid_dates.add(exp_raw)
+        except ValueError:
+            continue
+
+    sorted_expiries = sorted(valid_dates)
+    _EXPIRY_CACHE[instrument_key] = (today_str, sorted_expiries)
+    return sorted_expiries
+
+
+def discover_upstox_expiry(
+    instrument_key: str,
+    fallback_cycle: str = "monthly",
+    today_ist: date | None = None,
+) -> tuple[str, str, int]:
+    """Dynamically identify the best active expiry date & Weekly/Monthly cycle (auto-rolling 0-DTE)."""
+    today = today_ist or datetime.now(IST).date()
+    default_label = "Weekly" if fallback_cycle == "weekly" else "Monthly"
+    default_param = "current_week" if fallback_cycle == "weekly" else "current_month"
+
+    try:
+        expiries = _fetch_upstox_expiries(instrument_key, today)
+    except Exception as exc:
+        print(f"[{instrument_key}] Dynamic expiry discovery fallback ({default_param}): {exc}")
+        return default_param, default_label, 1
+
+    if not expiries:
+        return default_param, default_label, 1
+
+    parsed = [date.fromisoformat(e) for e in expiries]
+    # Auto-detect Weekly vs Monthly cycle from the gap between consecutive live expiries
+    if len(parsed) >= 2:
+        gap_days = (parsed[1] - parsed[0]).days
+        cycle_label = "Weekly" if gap_days <= 14 else "Monthly"
+    else:
+        cycle_label = default_label
+
+    # Avoid 0-DTE expiry-day gamma/decay risk by rolling to next expiry whenever available
+    chosen_date = parsed[-1]
+    for exp_d in parsed:
+        if (exp_d - today).days >= 1:
+            chosen_date = exp_d
+            break
+
+    dte = max((chosen_date - today).days, 0)
+    return chosen_date.isoformat(), cycle_label, dte
+
+
 def _fetch_upstox_option_chain(instrument_key: str, expiry_param: str) -> list[dict]:
     token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
     if not token:
@@ -715,30 +942,36 @@ def _fetch_upstox_option_chain(instrument_key: str, expiry_param: str) -> list[d
     return payload.get("data") or []
 
 
-def select_best_option_upstox(asset: dict, signal_type: str, spot: float, risk_move: float) -> dict | None:
+def select_best_option_upstox(
+    asset: dict,
+    signal_type: str,
+    spot: float,
+    risk_move: float,
+    rr_tp1: float = RR_TP1,
+    rr_tp2: float = RR_TP2,
+) -> dict | None:
     instrument_key = str(asset.get("upstox_key", "")).strip()
     if not instrument_key or not os.getenv("UPSTOX_ACCESS_TOKEN", "").strip():
         return None
 
-    is_weekly = asset.get("option_cycle") == "weekly"
-    primary_exp = "current_week" if is_weekly else "current_month"
-    roll_exp = "next_week" if is_weekly else "next_month"
+    today_ist = datetime.now(IST).date()
+    fallback_cycle = str(asset.get("option_cycle", "monthly")).strip().lower()
+    expiry_param, expiry_label, dte = discover_upstox_expiry(instrument_key, fallback_cycle, today_ist=today_ist)
 
-    chain = _fetch_upstox_option_chain(instrument_key, primary_exp)
+    chain = _fetch_upstox_option_chain(instrument_key, expiry_param)
     if not chain:
         return None
 
-    today_ist = datetime.now(IST).date()
-    first_expiry_str = str(chain[0].get("expiry", ""))
-    dte = 1
+    first_expiry_str = str(chain[0].get("expiry", "")).strip()[:10] or expiry_param
     try:
         exp_date = date.fromisoformat(first_expiry_str)
         dte = (exp_date - today_ist).days
-        if dte <= 0:
+        if dte <= 0 and expiry_param in ("current_week", "current_month"):
+            roll_exp = "next_week" if fallback_cycle == "weekly" else "next_month"
             rolled = _fetch_upstox_option_chain(instrument_key, roll_exp)
             if rolled:
                 chain = rolled
-                first_expiry_str = str(chain[0].get("expiry", ""))
+                first_expiry_str = str(chain[0].get("expiry", "")).strip()[:10]
                 dte = max((date.fromisoformat(first_expiry_str) - today_ist).days, 1)
     except Exception:
         pass
@@ -768,7 +1001,6 @@ def select_best_option_upstox(asset: dict, signal_type: str, spot: float, risk_m
         if entry_px <= 0:
             continue
 
-        # Liquidity guard: reject illiquid wide spreads (>6%)
         if bid > 0 and ask > bid and ((ask - bid) / entry_px) > MAX_BID_ASK_SPREAD_PCT:
             continue
 
@@ -777,7 +1009,7 @@ def select_best_option_upstox(asset: dict, signal_type: str, spot: float, risk_m
         iv = float(greeks.get("iv") or 0)
         abs_delta = abs(raw_delta)
         if abs_delta <= 0:
-            est_d, est_g = estimate_bs_greeks(spot, strike, dte, (iv / 100.0) if iv > 1 else iv, is_call)
+            est_d, est_g = estimate_bs_greeks(spot, strike, max(dte, 1), (iv / 100.0) if iv > 1 else iv, is_call)
             abs_delta = abs(est_d)
             raw_gamma = est_g
 
@@ -785,6 +1017,7 @@ def select_best_option_upstox(asset: dict, signal_type: str, spot: float, risk_m
         item = {
             "contract": f"{asset['name']} {_format_strike_num(strike)} {opt_suffix}",
             "expiry": first_expiry_str,
+            "expiry_type": expiry_label,
             "dte": max(dte, 0),
             "strike": strike,
             "opt_type": opt_suffix,
@@ -809,15 +1042,22 @@ def select_best_option_upstox(asset: dict, signal_type: str, spot: float, risk_m
     targets = compute_option_targets(
         entry_premium=best["entry_px"],
         risk_move=risk_move,
-        tp1_move=risk_move * RR_TP1,
-        tp2_move=risk_move * RR_TP2,
+        tp1_move=risk_move * rr_tp1,
+        tp2_move=risk_move * rr_tp2,
         abs_delta=best["abs_delta"],
         gamma=best["gamma"],
     )
     return {**best, **targets, "delta_display": round(best["abs_delta"] if is_call else -best["abs_delta"], 2)}
 
 
-def select_best_option_yfinance(asset: dict, signal_type: str, spot: float, risk_pct: float) -> dict | None:
+def select_best_option_yfinance(
+    asset: dict,
+    signal_type: str,
+    spot: float,
+    risk_pct: float,
+    rr_tp1: float = RR_TP1,
+    rr_tp2: float = RR_TP2,
+) -> dict | None:
     opt_ticker = str(asset.get("option_yf_ticker") or asset.get("yf_ticker") or "").strip()
     if not opt_ticker or opt_ticker.startswith("^") or opt_ticker.endswith("=F"):
         return None
@@ -912,19 +1152,27 @@ def select_best_option_yfinance(asset: dict, signal_type: str, spot: float, risk
     targets = compute_option_targets(
         entry_premium=best["entry_px"],
         risk_move=opt_risk_move,
-        tp1_move=opt_risk_move * RR_TP1,
-        tp2_move=opt_risk_move * RR_TP2,
+        tp1_move=opt_risk_move * rr_tp1,
+        tp2_move=opt_risk_move * rr_tp2,
         abs_delta=best["abs_delta"],
         gamma=best["gamma"],
     )
     return {**best, **targets, "delta_display": round(best["abs_delta"] if is_call else -best["abs_delta"], 2)}
 
 
-def select_best_option(asset: dict, signal_type: str, spot: float, risk_move: float, risk_pct: float) -> dict | None:
+def select_best_option(
+    asset: dict,
+    signal_type: str,
+    spot: float,
+    risk_move: float,
+    risk_pct: float,
+    rr_tp1: float = RR_TP1,
+    rr_tp2: float = RR_TP2,
+) -> dict | None:
     try:
         if asset["market"] == "IN_EQUITY":
-            return select_best_option_upstox(asset, signal_type, spot, risk_move)
-        return select_best_option_yfinance(asset, signal_type, spot, risk_pct)
+            return select_best_option_upstox(asset, signal_type, spot, risk_move, rr_tp1, rr_tp2)
+        return select_best_option_yfinance(asset, signal_type, spot, risk_pct, rr_tp1, rr_tp2)
     except Exception as exc:
         print(f"[{asset['name']}] Option chain lookup skipped: {exc}")
         return None
@@ -934,7 +1182,6 @@ def select_best_option(asset: dict, signal_type: str, spot: float, risk_move: fl
 # Live Trade Lifecycle Tracking (Target 1 / Target 2 / SL / EOD Updates)
 # =============================================================================
 def check_open_trade_lifecycle(asset: dict, latest_df: pd.DataFrame, state: dict) -> bool:
-    """Check if an active call hit T1, T2, SL, or EOD and send a threaded Telegram reply."""
     open_trades = state.setdefault("open_trades", {})
     trade = open_trades.get(asset["name"])
     if not trade or latest_df.empty:
@@ -948,7 +1195,6 @@ def check_open_trade_lifecycle(asset: dict, latest_df: pd.DataFrame, state: dict
     contract_line = f" | <code>{html.escape(trade['contract'])}</code>" if trade.get("contract") else ""
     now_str = datetime.now(IST).strftime("%H:%M IST")
 
-    # Determine active SL (trailed to entry/breakeven after T1 is booked)
     active_sl = trade["entry"] if trade.get("tp1_hit") else trade["sl"]
     hit_tp2 = (high >= trade["tp2"]) if side == "BUY" else (low <= trade["tp2"])
     hit_tp1 = (not trade.get("tp1_hit")) and ((high >= trade["tp1"]) if side == "BUY" else (low <= trade["tp1"]))
@@ -1014,14 +1260,15 @@ MARKET_LABELS = {
 }
 
 
-def _format_option_block(opt: dict | None, asset: dict, signal_type: str, spot: float) -> str:
+def _format_option_block(opt: dict | None, asset: dict, signal_type: str, spot: float, risk_pts: float, rr1: float, rr2: float) -> str:
     if opt:
         ocur = html.escape(opt["currency"])
         iv_part = f" | <b>IV:</b> {opt['iv_pct']}%" if opt.get("iv_pct") else ""
         note_line = f"• <i>{html.escape(opt['note'])}</i>\n" if opt.get("note") else ""
+        exp_meta = f"{opt['expiry_type']}, {opt['dte']} DTE" if opt.get("expiry_type") else f"{opt['dte']} DTE"
         return (
             f"⚡ <b>Best Option Strike ({html.escape(opt['chain_source'])}):</b>\n"
-            f"• <b>Contract:</b> <code>{html.escape(opt['contract'])}</code> | <b>Expiry:</b> {html.escape(opt['expiry'])} ({opt['dte']} DTE)\n"
+            f"• <b>Contract:</b> <code>{html.escape(opt['contract'])}</code> | <b>Expiry:</b> {html.escape(opt['expiry'])} ({html.escape(exp_meta)})\n"
             f"• <b>Option Entry:</b> {ocur}{opt['opt_entry']:.2f} | <b>Delta:</b> {opt['delta_display']:+.2f}{iv_part} | <b>OI:</b> {html.escape(opt['oi_str'])}\n"
             f"• <b>Option SL:</b> {ocur}{opt['opt_sl']:.2f} <i>(-{opt['opt_sl_pct']:.1f}%)</i>\n"
             f"• <b>Option Target 1:</b> {ocur}{opt['opt_tp1']:.2f} <i>(+{opt['opt_tp1_pct']:.1f}% | R:R 1:{opt['opt_rr1']})</i>\n"
@@ -1029,14 +1276,19 @@ def _format_option_block(opt: dict | None, asset: dict, signal_type: str, spot: 
             f"{note_line}\n"
         )
 
+    # Exact Indicator Lab Pro v7 1-ITM strike fallback when live option chain is offline
     step = asset.get("strike_step")
     if step:
         atm = round(spot / step) * step
+        itm_strike = atm - step if signal_type == "BUY" else atm + step
         side = "CE" if signal_type == "BUY" else "PE"
+        opt_sl_pts = round(risk_pts * ILP_OPT_DELTA, 1)
+        opt_t1_pts = round(risk_pts * rr1 * ILP_OPT_DELTA, 1)
+        opt_t2_pts = round(risk_pts * rr2 * ILP_OPT_DELTA, 1)
         return (
-            f"⚡ <b>Suggested Option Strike (Chain Offline — ATM Estimate):</b>\n"
-            f"• <b>Contract:</b> <code>{html.escape(asset['name'])} {_format_strike_num(atm)} {side}</code> (Nearest Expiry)\n"
-            f"• <i>Live liquid option quote unavailable; verify bid-ask spread on broker terminal.</i>\n\n"
+            f"⚡ <b>Suggested 1-ITM Strike (Chain Offline — Chart Formula):</b>\n"
+            f"• <b>Contract:</b> <code>{html.escape(asset['name'])} {_format_strike_num(itm_strike)} {side}</code> (1-ITM | Δ≈{ILP_OPT_DELTA:.2f})\n"
+            f"• <b>Est. Option Pts:</b> SL -{opt_sl_pts} pts | T1 +{opt_t1_pts} pts | T2 +{opt_t2_pts} pts\n\n"
         )
     return ""
 
@@ -1046,22 +1298,25 @@ def format_telegram_html(sig: dict, asset: dict, opt: dict | None = None) -> str
     cur = html.escape(sig["currency"])
     mkt = MARKET_LABELS.get(sig["market"], sig["market"])
     tfs_str = " + ".join(sig.get("timeframes") or [sig["interval"]])
+    strats_str = " + ".join(sig.get("strategies") or [sig.get("strategy", "EMA Confluence")])
     vol_str = f" | Vol={sig['vol_ratio']}×" if sig.get("vol_ratio") else ""
-    opt_block = _format_option_block(opt, asset, sig["signal"], sig["entry"])
+    sl_lbl = html.escape(sig.get("sl_mult_label", f"{ATR_SL_MULT}× ATR"))
+    opt_block = _format_option_block(opt, asset, sig["signal"], sig["entry"], sig["risk_points"], sig["rr_tp1"], sig["rr_tp2"])
     return (
         f"🚨 <b>{icon} {sig['signal']} CALL [{html.escape(tfs_str)}] — {html.escape(sig['name'])}</b> 🚨\n"
+        f"📌 <b>Strategy:</b> {html.escape(strats_str)}\n"
         f"🏅 <b>Setup Grade:</b> {html.escape(sig.get('grade', 'A'))} | <b>15m Trend:</b> {html.escape(sig.get('htf_bias', 'N/A'))}\n"
         f"🏷️ <b>Market:</b> {mkt}\n"
         f"📡 <b>Feed:</b> {html.escape(sig['data_source'])} | 🕒 {html.escape(sig['timestamp_ist'])}\n\n"
         f"{opt_block}"
-        f"📈 <b>Underlying Spot Levels (ATR-Based):</b>\n"
+        f"📈 <b>Underlying Spot Levels:</b>\n"
         f"• <b>Spot Entry:</b> {cur}{sig['entry']:.2f}\n"
-        f"• <b>Spot SL:</b> {cur}{sig['sl']:.2f} <i>(1.5× ATR | Risk: {sig['risk_pct']:.2f}%)</i>\n"
+        f"• <b>Spot SL:</b> {cur}{sig['sl']:.2f} <i>({sl_lbl} | Risk: {sig['risk_pct']:.2f}%)</i>\n"
         f"• <b>Spot Target 1:</b> {cur}{sig['tp1']:.2f} <i>(R:R 1:{sig['rr_tp1']})</i>\n"
         f"• <b>Spot Target 2:</b> {cur}{sig['tp2']:.2f} <i>(R:R 1:{sig['rr_tp2']})</i>\n\n"
-        f"📊 <b>Confluence:</b> EMA21/50/200 aligned | RSI(14)={sig['rsi']} | ADX(14)={sig['adx']}{vol_str}\n"
+        f"📊 <b>Indicators:</b> RSI={sig['rsi']} | ADX={sig['adx']} | ATR={sig['atr']}{vol_str}\n"
         f"🔔 <i>Live T1 / T2 / SL updates will be posted as replies to this message.</i>\n\n"
-        f"⚠️ <i>Educational &amp; research alert only. Not SEBI/SEC-registered investment advice. Manage position sizing responsibly.</i>"
+        f"⚠️ <i>Educational &amp; research alert only. Not SEBI/SEC-registered investment advice.</i>"
     )
 
 
@@ -1078,13 +1333,14 @@ def format_test_telegram_html(
     risk = ATR_SL_MULT * atr
     cur = html.escape(asset["currency"])
     risk_pct = (risk / close) * 100.0 if close > 0 else 0.0
-    opt_block = _format_option_block(opt, asset, "BUY", close)
+    opt_block = _format_option_block(opt, asset, "BUY", close, risk, RR_TP1, RR_TP2)
     tf_list = ", ".join(TIMEFRAMES)
     return (
-        f"🧪 <b>SYSTEM CHECK — {html.escape(asset['name'])} (Premium Bot Verified)</b> 🧪\n"
+        f"🧪 <b>SYSTEM CHECK — {html.escape(asset['name'])} (Dual-Engine Premium Bot)</b> 🧪\n"
+        f"📌 <b>Active Engines:</b> EMA Confluence + Indicator Lab Pro v7 (Chart Match)\n"
         f"📡 <b>Feed:</b> {html.escape(data_source)} | ⏱ <b>Sample TF:</b> {html.escape(tf)} | 🕒 {html.escape(bar_ts.strftime('%Y-%m-%d %H:%M IST'))}\n"
         f"🧭 <b>Timeframes:</b> {html.escape(tf_list)} (15m HTF Aligned + Auto-Merge)\n"
-        f"🛡️ <b>Guardrails:</b> {SIGNAL_COOLDOWN_MINUTES}m Cooldown | Max Spread {int(MAX_BID_ASK_SPREAD_PCT*100)}% | Live T1/T2/SL Tracking\n\n"
+        f"🛡️ <b>Guardrails:</b> {SIGNAL_COOLDOWN_MINUTES}m Cooldown | Max Spread {int(MAX_BID_ASK_SPREAD_PCT*100)}% | Live T1/T2/SL Replies\n\n"
         f"{opt_block}"
         f"📈 <b>Sample Underlying Spot Levels ({html.escape(tf)}):</b>\n"
         f"• <b>Close:</b> {cur}{close:.2f} | <b>SL:</b> {cur}{close - risk:.2f} ({risk_pct:.2f}%)\n"
@@ -1128,19 +1384,23 @@ def send_telegram_alert(
     return (data.get("result") or {}).get("message_id")
 
 
-def _merge_multi_tf_signals(signals: list[dict]) -> dict:
-    """When multiple timeframes fire the same direction on one cycle, merge into 1 clean alert."""
-    # Prefer the highest timeframe's ATR/SL/TP levels (cleaner structure, less noise)
-    primary = max(signals, key=lambda s: TF_PRIORITY.get(s["interval"], 0))
+def _merge_signals(signals: list[dict]) -> dict:
+    """Merge same-direction triggers across timeframes and/or strategies into 1 clean alert."""
+    primary = max(
+        signals,
+        key=lambda s: (TF_PRIORITY.get(s["interval"], 0), 1 if s.get("strategy") == "Indicator Lab Pro v7" else 0),
+    )
     merged = dict(primary)
     merged["timeframes"] = sorted({s["interval"] for s in signals}, key=lambda t: TF_PRIORITY.get(t, 0))
-    if len(merged["timeframes"]) >= 2:
+    merged["strategies"] = list(dict.fromkeys(s.get("strategy", "EMA Confluence") for s in signals))
+    if len(merged["strategies"]) >= 2:
+        merged["grade"] = "A+ (Dual-Engine + Chart Match)"
+    elif len(merged["timeframes"]) >= 2:
         merged["grade"] = "A+ (Multi-TF Confluence)"
     return merged
 
 
 def scan_once(state: dict, ignore_hours: bool = False) -> bool:
-    """Scan open markets across 1m/3m/5m/15m, track open trades, and send merged high-trust calls."""
     changed = False
     active_assets = [a for a in WATCHLIST if ignore_hours or is_market_open(a["market"])]
     if not active_assets:
@@ -1156,52 +1416,49 @@ def scan_once(state: dict, ignore_hours: bool = False) -> bool:
             if not tf_data:
                 continue
 
-            # 1. Update any open trade lifecycle (T1 / T2 / SL / EOD) using fastest available closed bar
             fastest_tf = "1m" if "1m" in tf_data else next(iter(tf_data))
             if check_open_trade_lifecycle(asset, tf_data[fastest_tf][0], state):
                 changed = True
 
-            # 2. Compute 15m HTF bias for higher-trust filtering
             htf_bias = None
             if "15m" in tf_data:
                 htf_enriched = compute_indicators(tf_data["15m"][0])
                 htf_bias = get_htf_bias(htf_enriched)
 
-            # 3. Evaluate all configured timeframes and collect fresh, non-duplicate signals
             triggered: list[dict] = []
             for tf in TIMEFRAMES:
                 if tf not in tf_data:
                     continue
                 raw_df, src = tf_data[tf]
                 enriched = compute_indicators(raw_df)
-                sig = evaluate_closed_candle(
-                    asset,
-                    enriched,
-                    src,
-                    tf,
-                    htf_bias=htf_bias,
-                    ignore_freshness=ignore_hours,
-                )
-                if not sig:
-                    continue
-                if last_signals.get(sig["state_key"]) == sig["signature"]:
-                    print(f"[{asset['name']} | {tf}] Duplicate signal suppressed.")
-                    continue
-                triggered.append(sig)
+
+                for eval_fn in (evaluate_closed_candle, evaluate_ilp_v7_candle):
+                    sig = eval_fn(
+                        asset,
+                        enriched,
+                        src,
+                        tf,
+                        htf_bias=htf_bias,
+                        ignore_freshness=ignore_hours,
+                    )
+                    if not sig:
+                        continue
+                    if last_signals.get(sig["state_key"]) == sig["signature"]:
+                        print(f"[{asset['name']} | {sig['strategy']} | {tf}] Duplicate suppressed.")
+                        continue
+                    triggered.append(sig)
 
             if not triggered:
                 continue
 
-            # Group by direction (if conflicting directions somehow appear, skip both to protect members)
             directions = {s["signal"] for s in triggered}
             if len(directions) > 1:
-                print(f"[{asset['name']}] Conflicting signals across timeframes — skipped for safety.")
+                print(f"[{asset['name']}] Conflicting signals across timeframes/engines — skipped for safety.")
                 continue
 
-            merged_sig = _merge_multi_tf_signals(triggered)
+            merged_sig = _merge_signals(triggered)
             direction_str = merged_sig["signal"]
 
-            # Skip if this asset already has an open trade in the same direction or is on cooldown
             existing_trade = open_trades.get(asset["name"])
             if existing_trade and existing_trade.get("signal") == direction_str:
                 print(f"[{asset['name']}] Already tracking an open {direction_str} trade — suppressed.")
@@ -1216,6 +1473,8 @@ def scan_once(state: dict, ignore_hours: bool = False) -> bool:
                 merged_sig["entry"],
                 merged_sig["risk_points"],
                 merged_sig["risk_pct"],
+                rr_tp1=merged_sig["rr_tp1"],
+                rr_tp2=merged_sig["rr_tp2"],
             )
             msg_id = send_telegram_alert(format_telegram_html(merged_sig, asset, opt))
 
@@ -1238,8 +1497,9 @@ def scan_once(state: dict, ignore_hours: bool = False) -> bool:
             }
             changed = True
             tfs_label = "+".join(merged_sig["timeframes"])
+            strats_label = "+".join(merged_sig["strategies"])
             opt_info = f" | Strike: {opt['contract']} @ {opt['opt_entry']}" if opt else ""
-            print(f"[{asset['name']} | {tfs_label}] Sent {direction_str} ({merged_sig['grade']}){opt_info}.")
+            print(f"[{asset['name']} | {strats_label} | {tfs_label}] Sent {direction_str}{opt_info}.")
         except Exception as exc:
             print(f"[{asset['name']}] Error: {exc}", file=sys.stderr)
     return changed
@@ -1247,7 +1507,7 @@ def scan_once(state: dict, ignore_hours: bool = False) -> bool:
 
 def main() -> None:
     load_local_env()
-    parser = argparse.ArgumentParser(description="Reliable Multi-Asset, Multi-TF Options Signal Bot.")
+    parser = argparse.ArgumentParser(description="Reliable Dual-Engine Multi-Asset Options Signal Bot.")
     parser.add_argument("--ignore-hours", action="store_true", help="Scan all markets even when closed.")
     parser.add_argument("--test-alert", action="store_true", help="Send one live-data system check alert to Telegram.")
     parser.add_argument(

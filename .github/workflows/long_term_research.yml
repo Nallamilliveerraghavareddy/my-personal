@@ -50,6 +50,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          LONG_TERM_TELEGRAM_CHAT_ID: ${{ secrets.LONG_TERM_TELEGRAM_CHAT_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           RESEARCH_MARKET: ${{ github.event.inputs.market || 'BOTH' }}
           TOP_N_PER_MARKET: ${{ github.event.inputs.top_n || '5' }}

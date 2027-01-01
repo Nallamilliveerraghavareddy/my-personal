@@ -8,8 +8,8 @@ Runs on GitHub Actions (weekly schedule + on-demand manual trigger):
     3. Long-Term Technical Structure (25 pts): 50/200 DMA trend, RSI accumulation zone, 52W high structure.
     4. Momentum & Consensus (10 pts): Recommendation consensus + recent news catalyst check.
 - Computes Accumulation Zone, Structural Stop/Invalidation level, and 12-24M Target for each top pick.
-- Optionally enriches each pick with a concise AI thesis if GEMINI_API_KEY is set (works 100% offline/without it).
-- Publishes formatted Telegram briefings (India + US) and saves a full Markdown report under reports/.
+- Optionally enriches each pick with a concise AI thesis if GEMINI_API_KEY is set (works 100% without it).
+- Publishes formatted Telegram briefings (auto-chunked < 4096 chars with retries) and saves Markdown under reports/.
 """
 
 from __future__ import annotations
@@ -123,7 +123,6 @@ def _extract_latest_headline(news_items: list | None) -> str:
 # Quantitative Research & Scoring Engine (100-Point Institutional Model)
 # =============================================================================
 def score_stock(meta: dict[str, str], info: dict, hist: pd.DataFrame, news: list | None, market: str) -> dict | None:
-    """Compute a 100-point long-term investment score, accumulation zone, and 12-24M target."""
     if hist is None or len(hist) < 60:
         return None
 
@@ -142,12 +141,11 @@ def score_stock(meta: dict[str, str], info: dict, hist: pd.DataFrame, news: list
     pct_from_52w = ((price - high_52w) / high_52w) * 100.0 if high_52w > 0 else 0.0
     ret_6m = ((price / float(close_s.iloc[-126])) - 1.0) * 100.0 if len(close_s) >= 126 else 0.0
 
-    # Fundamental fields
-    roe = _safe_float(info.get("returnOnEquity"))       # decimal e.g. 0.22
-    rev_g = _safe_float(info.get("revenueGrowth"))      # decimal
-    earn_g = _safe_float(info.get("earningsGrowth"))    # decimal
+    roe = _safe_float(info.get("returnOnEquity"))
+    rev_g = _safe_float(info.get("revenueGrowth"))
+    earn_g = _safe_float(info.get("earningsGrowth"))
     op_margin = _safe_float(info.get("operatingMargins"))
-    de_ratio = _safe_float(info.get("debtToEquity"))    # Yahoo reports as % (e.g. 45.0 = 0.45x)
+    de_ratio = _safe_float(info.get("debtToEquity"))
     fwd_pe = _safe_float(info.get("forwardPE"))
     trail_pe = _safe_float(info.get("trailingPE"))
     pe = fwd_pe or trail_pe
@@ -169,8 +167,7 @@ def score_stock(meta: dict[str, str], info: dict, hist: pd.DataFrame, news: list
         q_score += 10 if earn_g >= 0.15 else 7 if earn_g >= 0.08 else 4 if earn_g > 0 else 0
     else:
         q_score += 4
-    is_fin = meta["sector"] in FINANCIAL_SECTORS
-    if is_fin:
+    if meta["sector"] in FINANCIAL_SECTORS:
         q_score += 8 if (op_margin is not None and op_margin >= 0.25) else 5
     else:
         if de_ratio is not None:
@@ -200,7 +197,6 @@ def score_stock(meta: dict[str, str], info: dict, hist: pd.DataFrame, news: list
         t_score += 10
     elif price >= dma200 * 0.96:
         t_score += 5
-    # Ideal accumulation: healthy RSI (42-66) and not chased far above 50 DMA
     if 42.0 <= rsi14 <= 66.0:
         t_score += 8
     elif 35.0 <= rsi14 < 42.0:
@@ -208,9 +204,9 @@ def score_stock(meta: dict[str, str], info: dict, hist: pd.DataFrame, news: list
     else:
         t_score += 2
     if -18.0 <= pct_from_52w <= -2.0:
-        t_score += 4  # Pullback within uptrend
+        t_score += 4
     elif pct_from_52w > -2.0:
-        t_score += 3  # Breakout strength
+        t_score += 3
     if ret_6m > 5.0:
         t_score += 3
     elif ret_6m >= 0:
@@ -225,12 +221,11 @@ def score_stock(meta: dict[str, str], info: dict, hist: pd.DataFrame, news: list
     else:
         c_score += 3
     if dma50 > dma200:
-        c_score += 3  # Golden cross structural alignment
+        c_score += 3
 
     total_score = round(min(q_score + v_score + t_score + c_score, 100.0), 1)
     rating = "STRONG ACCUMULATE" if total_score >= 76 else "ACCUMULATE" if total_score >= 65 else "WATCHLIST"
 
-    # Accumulation Zone, Long-Term Support/SL, and 12-24M Target
     zone_low = round(min(price * 0.97, max(dma50, dma200) * 0.99), 2)
     zone_high = round(price * 1.015, 2)
     if zone_low >= zone_high:
@@ -238,7 +233,6 @@ def score_stock(meta: dict[str, str], info: dict, hist: pd.DataFrame, news: list
 
     structural_sl = round(min(dma200 * 0.94, price * 0.85), 2)
 
-    # Conservative 12-24M target: blend analyst consensus & fundamental growth floor
     growth_est = min(max((earn_g or rev_g or 0.12), 0.10), 0.25)
     fundamental_target = price * (1.0 + growth_est * 1.25)
     if analyst_target and analyst_target > price * 1.05:
@@ -249,7 +243,6 @@ def score_stock(meta: dict[str, str], info: dict, hist: pd.DataFrame, news: list
 
     headline = _extract_latest_headline(news)
 
-    # Deterministic data-grounded thesis (used directly or enriched by Gemini if key present)
     thesis_parts = []
     if roe is not None:
         thesis_parts.append(f"ROE {roe*100:.1f}%")
@@ -306,7 +299,6 @@ def research_universe(universe: list[dict[str, str]], market: str) -> list[dict]
 
 
 def enrich_with_gemini_thesis(picks: list[dict]) -> None:
-    """Optional: if GEMINI_API_KEY is configured in GitHub Secrets, add a sharp 1-sentence AI thesis."""
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key or not picks:
         return
@@ -351,7 +343,7 @@ def enrich_with_gemini_thesis(picks: list[dict]) -> None:
 
 
 # =============================================================================
-# Report Generation (Markdown Archive + Telegram Briefing)
+# Report Generation (Markdown Archive + Auto-Chunked Telegram Briefing)
 # =============================================================================
 def build_markdown_report(india_picks: list[dict], us_picks: list[dict], run_dt: datetime) -> str:
     lines = [
@@ -387,49 +379,78 @@ def build_markdown_report(india_picks: list[dict], us_picks: list[dict], run_dt:
     return "\n".join(lines) + "\n"
 
 
-def format_telegram_market_brief(title: str, picks: list[dict], run_dt: datetime) -> str:
+def format_telegram_market_briefs(title: str, picks: list[dict], run_dt: datetime, max_chars: int = 3800) -> list[str]:
+    """Build one or more Telegram HTML messages guaranteed to stay under Telegram's 4096-char limit."""
     header = (
         f"🏛️ <b>{html.escape(title)}</b>\n"
         f"📅 <b>Research Date:</b> {run_dt.strftime('%d %b %Y')} | ⏳ <b>Horizon:</b> 12–24 Months\n\n"
     )
-    blocks = []
+    footer = "\n\n⚠️ <i>Automated quantitative research for educational use only. Not SEBI/SEC-registered investment advice.</i>"
+
+    messages: list[str] = []
+    current_blocks: list[str] = []
+    part = 1
+
     for i, p in enumerate(picks, 1):
         c = html.escape(p["currency"])
         roe_s = f"{p['roe_pct']}%" if p["roe_pct"] is not None else "N/A"
         pe_s = f"{p['pe']}x" if p["pe"] is not None else "N/A"
         rev_s = f"{p['rev_growth_pct']:+.1f}%" if p["rev_growth_pct"] is not None else "N/A"
         badge = "🌟" if p["rating"] == "STRONG ACCUMULATE" else "✅"
-        blocks.append(
+        block = (
             f"<b>{i}. {badge} {html.escape(p['name'])}</b> (<code>{html.escape(p['ticker'])}</code>) — <b>{p['score']}/100</b>\n"
             f"• <b>CMP:</b> {c}{p['price']:.2f} | <b>Buy Zone:</b> {c}{p['zone_low']:.2f}–{c}{p['zone_high']:.2f}\n"
             f"• <b>12–24M Target:</b> {c}{p['target_12m']:.2f} <i>(+{p['upside_pct']}%)</i> | <b>Support/SL:</b> {c}{p['structural_sl']:.2f}\n"
             f"• <b>Quality:</b> ROE {roe_s} | Rev {rev_s} | P/E {pe_s}\n"
             f"• <i>{html.escape(p['thesis'])}</i>"
         )
-    footer = "\n\n⚠️ <i>Automated quantitative research for educational use only. Not SEBI/SEC-registered investment advice.</i>"
-    return header + "\n\n".join(blocks) + footer
+        prefix = header if part == 1 else f"🏛️ <b>{html.escape(title)} (Part {part})</b>\n\n"
+        candidate = prefix + "\n\n".join(current_blocks + [block]) + footer
+        if current_blocks and len(candidate) > max_chars:
+            messages.append(prefix + "\n\n".join(current_blocks))
+            part += 1
+            current_blocks = [block]
+        else:
+            current_blocks.append(block)
+
+    if current_blocks:
+        final_prefix = header if part == 1 else f"🏛️ <b>{html.escape(title)} (Part {part})</b>\n\n"
+        messages.append(final_prefix + "\n\n".join(current_blocks) + footer)
+    return messages
 
 
-def send_telegram_message(text_html: str) -> None:
+def send_telegram_message(text_html: str, retries: int = 3) -> None:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    chat_id = (os.getenv("LONG_TERM_TELEGRAM_CHAT_ID", "") or os.getenv("TELEGRAM_CHAT_ID", "")).strip()
     if not token or not chat_id:
-        print("Skipping Telegram send (TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set).")
-        return
-    resp = requests.post(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        json={
-            "chat_id": chat_id,
-            "text": text_html,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-        },
-        timeout=20,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    if not data.get("ok"):
-        raise RuntimeError(f"Telegram API error: {data}")
+        raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID environment variable.")
+
+    last_exc: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={
+                    "chat_id": chat_id,
+                    "text": text_html,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                },
+                timeout=20,
+            )
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries:
+                time.sleep(1.5 * attempt)
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            if not data.get("ok"):
+                raise RuntimeError(f"Telegram API error: {data}")
+            return
+        except Exception as exc:
+            last_exc = exc
+            if attempt < retries:
+                time.sleep(1.5 * attempt)
+    raise RuntimeError(f"Telegram sendMessage failed after {retries} attempts: {last_exc}")
 
 
 def main() -> None:
@@ -474,10 +495,14 @@ def main() -> None:
 
     if not args.no_telegram:
         if india_picks:
-            send_telegram_message(format_telegram_market_brief("🇮🇳 LONG-TERM STOCK RESEARCH — INDIA (NSE)", india_picks, run_dt))
+            for msg in format_telegram_market_briefs("🇮🇳 LONG-TERM STOCK RESEARCH — INDIA (NSE)", india_picks, run_dt):
+                send_telegram_message(msg)
+                time.sleep(0.5)
             print("Sent India long-term research briefing to Telegram.")
         if us_picks:
-            send_telegram_message(format_telegram_market_brief("🇺🇸 LONG-TERM STOCK RESEARCH — US EQUITIES", us_picks, run_dt))
+            for msg in format_telegram_market_briefs("🇺🇸 LONG-TERM STOCK RESEARCH — US EQUITIES", us_picks, run_dt):
+                send_telegram_message(msg)
+                time.sleep(0.5)
             print("Sent US long-term research briefing to Telegram.")
 
 
