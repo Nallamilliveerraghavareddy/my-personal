@@ -37,7 +37,6 @@ from telegram.error import TelegramError
 IST = ZoneInfo("Asia/Kolkata")
 APP_ROOT = Path(__file__).resolve().parent
 load_dotenv(APP_ROOT / ".env")
-load_dotenv(APP_ROOT.parent / ".env")
 
 logging.basicConfig(
     level=logging.INFO,

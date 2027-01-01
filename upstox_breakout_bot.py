@@ -492,7 +492,7 @@ class Bot:
 
 def load_local_settings() -> None:
     """Load telegram_signal_bot/.env (completely independent of indicator_lab)."""
-    for path in (APP_ROOT / ".env", APP_ROOT.parent / ".env"):
+    for path in (APP_ROOT / ".env",):
         if not path.exists():
             continue
         for line in path.read_text(encoding="utf-8").splitlines():
