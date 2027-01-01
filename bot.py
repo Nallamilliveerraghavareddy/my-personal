@@ -177,7 +177,7 @@ REQUIRE_HTF_ALIGNMENT = os.getenv("REQUIRE_HTF_ALIGNMENT", "true").strip().lower
 TARGET_DELTA = 0.58            # 1-ITM / ATM balance (~0.55-0.60 Delta)
 MIN_ABS_DELTA = 0.38
 MAX_ABS_DELTA = 0.72
-MAX_BID_ASK_SPREAD_PCT = 0.06  # Reject illiquid strikes with >6% bid-ask spread
+MAX_BID_ASK_SPREAD_PCT = 0.05  # Reject illiquid strikes with >5% bid-ask spread
 MAX_OPT_SL_PCT = 0.35          # Cap option SL at 35% of premium
 
 STATE_FILE = Path(__file__).resolve().parent / "bot_state.json"
@@ -297,9 +297,24 @@ def load_bot_state() -> dict:
 
 
 def save_bot_state(state: dict) -> None:
+    # Prune expired cooldown entries (>24h old) so bot_state.json stays compact in git
+    cutoff = datetime.now(IST) - timedelta(hours=24)
+    cooldowns = state.get("cooldowns")
+    if isinstance(cooldowns, dict):
+        state["cooldowns"] = {
+            k: v for k, v in cooldowns.items()
+            if _is_iso_newer_than(v, cutoff)
+        }
     tmp = STATE_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     tmp.replace(STATE_FILE)
+
+
+def _is_iso_newer_than(iso_str: str, cutoff: datetime) -> bool:
+    try:
+        return datetime.fromisoformat(iso_str).astimezone(IST) >= cutoff
+    except Exception:
+        return False
 
 
 def is_on_cooldown(state: dict, asset_name: str, signal_type: str, now_ist: datetime | None = None) -> bool:
@@ -373,7 +388,8 @@ def fetch_ohlcv_upstox(instrument_key: str, interval: str, state: dict | None = 
     now_ist = datetime.now(IST)
     records: list[dict] = []
     for row in raw_rows:
-        ts = pd.Timestamp(row[0]).tz_convert(IST)
+        raw_ts = pd.Timestamp(row[0])
+        ts = raw_ts.tz_localize(IST) if raw_ts.tzinfo is None else raw_ts.tz_convert(IST)
         if ts.to_pydatetime() + timedelta(seconds=bar_seconds + 5) > now_ist:
             continue
         records.append(
@@ -634,6 +650,7 @@ def evaluate_closed_candle(
         "rsi": round(rsi, 1),
         "adx": round(adx, 1),
         "atr": round(atr, 2),
+        "bar_ts_iso": bar_ts.isoformat(),
         "timestamp_ist": bar_ts.strftime("%Y-%m-%d %H:%M IST"),
         "state_key": f"{asset['name']}|EMA|{timeframe}",
         "signature": f"{bar_ts.isoformat()}|{asset['name']}|EMA|{timeframe}|{signal_type}",
@@ -753,6 +770,7 @@ def evaluate_ilp_v7_candle(
         "rsi": round(rsi, 1),
         "adx": round(adx, 1),
         "atr": round(atr, 2),
+        "bar_ts_iso": bar_ts.isoformat(),
         "timestamp_ist": bar_ts.strftime("%Y-%m-%d %H:%M IST"),
         "state_key": f"{asset['name']}|ILPv7|{timeframe}",
         "signature": f"{bar_ts.isoformat()}|{asset['name']}|ILPv7|{timeframe}|{signal_type}",
@@ -1095,12 +1113,21 @@ def select_best_option_yfinance(
     opt_spot = spot
     is_proxy = bool(asset.get("option_yf_ticker"))
     if is_proxy:
+        proxy_px = 0.0
         try:
-            fast_px = float(tk.fast_info.get("lastPrice") or 0)
-            if fast_px > 0:
-                opt_spot = fast_px
+            proxy_px = float(tk.fast_info.get("lastPrice") or 0)
         except Exception:
-            pass
+            proxy_px = 0.0
+        if proxy_px <= 0:
+            try:
+                px_hist = tk.history(period="2d")
+                if px_hist is not None and not px_hist.empty:
+                    proxy_px = float(px_hist["Close"].dropna().iloc[-1])
+            except Exception:
+                proxy_px = 0.0
+        if proxy_px <= 0:
+            return None  # Never fall back to futures price for ETF option strikes
+        opt_spot = proxy_px
 
     opt_risk_move = opt_spot * (risk_pct / 100.0)
     opt_suffix = "CALL" if is_call else "PUT"
@@ -1177,8 +1204,15 @@ def select_best_option(
 ) -> dict | None:
     try:
         if asset["market"] == "IN_EQUITY":
-            return select_best_option_upstox(asset, signal_type, spot, risk_move, rr_tp1, rr_tp2)
-        return select_best_option_yfinance(asset, signal_type, spot, risk_pct, rr_tp1, rr_tp2)
+            opt = select_best_option_upstox(asset, signal_type, spot, risk_move, rr_tp1, rr_tp2)
+        else:
+            opt = select_best_option_yfinance(asset, signal_type, spot, risk_pct, rr_tp1, rr_tp2)
+        if opt:
+            # Strict math sanity check: never publish malformed option prices to subscribers
+            if not (0 < opt["opt_sl"] < opt["opt_entry"] < opt["opt_tp1"] < opt["opt_tp2"]):
+                print(f"[{asset['name']}] Rejected inconsistent option targets: {opt}")
+                return None
+        return opt
     except Exception as exc:
         print(f"[{asset['name']}] Option chain lookup skipped: {exc}")
         return None
@@ -1206,8 +1240,23 @@ def check_open_trade_lifecycle(asset: dict, latest_df: pd.DataFrame, state: dict
         except Exception:
             pass
 
-    bar = latest_df.iloc[-1]
-    high, low, close = float(bar["high"]), float(bar["low"]), float(bar["close"])
+    # Evaluate ONLY closed bars strictly AFTER trade entry (prevents false hits from pre-entry/delayed bars)
+    after_iso = trade.get("last_checked_bar_ts") or trade.get("entry_bar_ts") or opened_iso
+    eval_df = latest_df
+    if after_iso:
+        try:
+            after_ts = pd.Timestamp(after_iso).tz_convert(IST)
+            eval_df = latest_df[latest_df.index > after_ts]
+        except Exception:
+            pass
+    if eval_df.empty:
+        return False
+
+    high = float(eval_df["high"].max())
+    low = float(eval_df["low"].min())
+    close = float(eval_df["close"].iloc[-1])
+    trade["last_checked_bar_ts"] = eval_df.index[-1].isoformat()
+
     cur = html.escape(trade["currency"])
     side = trade["signal"]
     reply_id = trade.get("message_id")
@@ -1215,9 +1264,27 @@ def check_open_trade_lifecycle(asset: dict, latest_df: pd.DataFrame, state: dict
     now_str = datetime.now(IST).strftime("%H:%M IST")
 
     active_sl = trade["entry"] if trade.get("tp1_hit") else trade["sl"]
+    hit_sl = (low <= active_sl) if side == "BUY" else (high >= active_sl)
     hit_tp2 = (high >= trade["tp2"]) if side == "BUY" else (low <= trade["tp2"])
     hit_tp1 = (not trade.get("tp1_hit")) and ((high >= trade["tp1"]) if side == "BUY" else (low <= trade["tp1"]))
-    hit_sl = (low <= active_sl) if side == "BUY" else (high >= active_sl)
+
+    # Conservative institutional order: if SL is hit on the same bar, report SL honestly first
+    if hit_sl:
+        if trade.get("tp1_hit"):
+            msg = (
+                f"🛡️ <b>BREAKEVEN EXIT (After T1) — {html.escape(asset['name'])} ({side})</b>{contract_line}\n"
+                f"• <b>Remaining Qty Closed at Cost:</b> {cur}{active_sl:.2f} | 🕒 {now_str}\n"
+                f"✅ <i>T1 profit locked; remaining position protected at breakeven.</i>"
+            )
+        else:
+            msg = (
+                f"🛑 <b>STOP-LOSS HIT — {html.escape(asset['name'])} ({side})</b>{contract_line}\n"
+                f"• <b>Spot SL Triggered:</b> {cur}{active_sl:.2f} | 🕒 {now_str}\n"
+                f"📌 <i>Risk strictly respected — trade closed.</i>"
+            )
+        send_telegram_alert(msg, reply_to_message_id=reply_id)
+        del open_trades[asset["name"]]
+        return True
 
     if hit_tp2:
         msg = (
@@ -1237,23 +1304,6 @@ def check_open_trade_lifecycle(asset: dict, latest_df: pd.DataFrame, state: dict
             f"🛡️ <i>Action: Book partial profits and trail Stop-Loss to Cost ({cur}{trade['entry']:.2f}).</i>"
         )
         send_telegram_alert(msg, reply_to_message_id=reply_id)
-        return True
-
-    if hit_sl:
-        if trade.get("tp1_hit"):
-            msg = (
-                f"🛡️ <b>BREAKEVEN EXIT (After T1) — {html.escape(asset['name'])} ({side})</b>{contract_line}\n"
-                f"• <b>Remaining Qty Closed at Cost:</b> {cur}{active_sl:.2f} | 🕒 {now_str}\n"
-                f"✅ <i>T1 profit locked; remaining position protected at breakeven.</i>"
-            )
-        else:
-            msg = (
-                f"🛑 <b>STOP-LOSS HIT — {html.escape(asset['name'])} ({side})</b>{contract_line}\n"
-                f"• <b>Spot SL Triggered:</b> {cur}{active_sl:.2f} | 🕒 {now_str}\n"
-                f"📌 <i>Risk strictly respected — trade closed.</i>"
-            )
-        send_telegram_alert(msg, reply_to_message_id=reply_id)
-        del open_trades[asset["name"]]
         return True
 
     if is_eod_squareoff_window(asset["market"]):
@@ -1531,6 +1581,7 @@ def scan_once(state: dict, ignore_hours: bool = False) -> bool:
                 "contract": opt["contract"] if opt else "",
                 "message_id": msg_id,
                 "tp1_hit": False,
+                "entry_bar_ts": merged_sig.get("bar_ts_iso", datetime.now(IST).isoformat()),
                 "opened_at": datetime.now(IST).isoformat(),
             }
             changed = True
