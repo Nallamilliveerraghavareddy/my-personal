@@ -50,12 +50,12 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run 1-minute multi-market signal bot
+      - name: Run 1-minute multi-market, multi-TF (1m/3m/5m/15m) options signal bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
-          BOT_INTERVAL: "5m"
+          BOT_TIMEFRAMES: "1m,3m,5m,15m"
           BOT_LOOP_MINUTES: "5"
           IGNORE_MARKET_HOURS: ${{ github.event.inputs.ignore_market_hours || 'false' }}
           SEND_TEST_ALERT: ${{ github.event.inputs.send_test_alert || 'false' }}
