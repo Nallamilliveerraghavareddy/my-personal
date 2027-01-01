@@ -2,16 +2,14 @@ name: Multi-Market 1m Trading Signal Bot
 
 on:
   schedule:
-    # Runs every 15 minutes during active India, Commodity & US market hours (03:00-20:59 UTC, Mon-Fri).
-    # Each run executes 15 consecutive 1-minute scan cycles (BOT_LOOP_MINUTES=15) for continuous 1-minute
-    # scanning without GitHub Actions throttling/dropping high-frequency */5 crons.
-    - cron: "* * * * *"
+    # Scan once per minute for four minutes, leaving time for the next five-minute scheduled run.
+    - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       ignore_market_hours:
-        description: "Scan all markets even when closed"
+        description: "Scan outside market hours (may use stale data)"
         required: false
-        default: "true"
+        default: "false"
         type: choice
         options:
           - "true"
@@ -57,8 +55,8 @@ jobs:
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
           BOT_TIMEFRAMES: "1m,3m,5m,15m"
-          BOT_LOOP_MINUTES: "15"
-          BOT_MAX_RUNTIME_SECONDS: "840"
+          BOT_LOOP_MINUTES: "4"
+          BOT_MAX_RUNTIME_SECONDS: "265"
           SIGNAL_COOLDOWN_MINUTES: "15"
           REQUIRE_HTF_ALIGNMENT: "true"
           IGNORE_MARKET_HOURS: ${{ github.event.inputs.ignore_market_hours || 'false' }}

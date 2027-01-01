@@ -1605,7 +1605,7 @@ def main() -> None:
         "--loop-minutes",
         type=int,
         default=int(os.getenv("BOT_LOOP_MINUTES", "1")),
-        help="Number of 1-minute scan cycles to run per invocation (use 5 inside 5m GitHub Actions cron).",
+        help="Number of 1-minute scan cycles to run per invocation (use 4 inside 5m GitHub Actions cron).",
     )
     args = parser.parse_args()
 
