@@ -26,6 +26,7 @@ import os
 import sys
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -34,11 +35,6 @@ import numpy as np
 import pandas as pd
 import requests
 import yfinance as yf
-
-try:
-    import pandas_ta as ta
-except Exception:
-    ta = None
 
 # =============================================================================
 # User Configuration — Add/Remove Timeframes, Symbols & Guardrails Here
@@ -155,9 +151,9 @@ RSI_LEN = 14
 ADX_LEN = 14
 ATR_LEN = 14
 
-ADX_MIN = 25.0
-ADX_STRONG = 30.0
-VOL_SURGE_MULT = 1.05
+ADX_MIN = 20.0
+ADX_STRONG = 28.0
+VOL_SURGE_MULT = 0.85
 ATR_SL_MULT = 1.5
 RR_TP1 = 1.5
 RR_TP2 = 2.5
@@ -344,26 +340,35 @@ def fetch_ohlcv_upstox(instrument_key: str, interval: str, state: dict | None = 
     end_date = today - timedelta(days=1)
 
     raw_rows: list[list] = []
-    for url in (
-        f"{UPSTOX_BASE}/v3/historical-candle/{enc_key}/{unit}/{num}/{end_date}/{start_date}",
-        f"{UPSTOX_BASE}/v3/historical-candle/intraday/{enc_key}/{unit}/{num}",
+    errors: list[str] = []
+    for label, url in (
+        ("historical", f"{UPSTOX_BASE}/v3/historical-candle/{enc_key}/{unit}/{num}/{end_date}/{start_date}"),
+        ("intraday", f"{UPSTOX_BASE}/v3/historical-candle/intraday/{enc_key}/{unit}/{num}"),
     ):
-        resp = _request_with_retry("GET", url, headers=headers, timeout=20)
-        if resp.status_code == 401 and state is not None:
-            notify_admin_once_daily(
-                state,
-                "upstox_401",
-                "⚠️ <b>Bot Health Alert:</b> Upstox API returned <code>401 Unauthorized</code>. "
-                "Please refresh <code>UPSTOX_ACCESS_TOKEN</code> in GitHub Secrets. Bot fell back to Yahoo Finance.",
-            )
-        resp.raise_for_status()
-        payload = resp.json()
-        if payload.get("status") != "success":
-            raise RuntimeError(f"Upstox API error: {payload}")
-        raw_rows.extend((payload.get("data") or {}).get("candles") or [])
+        try:
+            resp = _request_with_retry("GET", url, headers=headers, timeout=15, retries=2)
+            if resp.status_code == 401:
+                if state is not None:
+                    notify_admin_once_daily(
+                        state,
+                        "upstox_401",
+                        "⚠️ <b>Bot Health Alert:</b> Upstox API returned <code>401 Unauthorized</code>. "
+                        "Please refresh <code>UPSTOX_ACCESS_TOKEN</code> in GitHub Secrets. Bot fell back to Yahoo Finance.",
+                    )
+                resp.raise_for_status()
+            if resp.status_code >= 400:
+                errors.append(f"{label} HTTP {resp.status_code}")
+                continue
+            payload = resp.json()
+            if payload.get("status") != "success":
+                errors.append(f"{label} API error")
+                continue
+            raw_rows.extend((payload.get("data") or {}).get("candles") or [])
+        except Exception as exc:
+            errors.append(f"{label}: {exc}")
 
     if not raw_rows:
-        raise RuntimeError(f"Upstox returned no candles for {instrument_key} ({interval}).")
+        raise RuntimeError(f"Upstox returned no candles for {instrument_key} ({interval}): {'; '.join(errors)}")
 
     now_ist = datetime.now(IST)
     records: list[dict] = []
@@ -389,6 +394,7 @@ def fetch_ohlcv_upstox(instrument_key: str, interval: str, state: dict | None = 
 
 def fetch_ohlcv_yfinance(ticker: str, interval: str) -> pd.DataFrame:
     period = "5d" if interval == "1m" else "25d" if interval == "5m" else "30d"
+    bar_seconds = INTERVAL_MAP.get(interval, ("minutes", 5, 300))[2]
     df = yf.download(ticker, interval=interval, period=period, progress=False, auto_adjust=False)
     if df is None or df.empty:
         raise RuntimeError(f"No Yahoo Finance data for {ticker} ({interval}).")
@@ -396,7 +402,11 @@ def fetch_ohlcv_yfinance(ticker: str, interval: str) -> pd.DataFrame:
         df.columns = [col[0] for col in df.columns]
     df = df.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]].dropna()
     df.index = df.index.tz_localize("UTC").tz_convert(IST) if df.index.tz is None else df.index.tz_convert(IST)
-    return df.iloc[:-1] if len(df) > 1 else df
+    # Drop the latest bar ONLY if it is still forming (never drop an already-closed delayed bar)
+    now_ist = datetime.now(IST)
+    if len(df) > 1 and (df.index[-1].to_pydatetime() + timedelta(seconds=bar_seconds + 5) > now_ist):
+        df = df.iloc[:-1]
+    return df
 
 
 def fetch_base_ohlcv(asset: dict, base_tf: str, state: dict | None = None) -> tuple[pd.DataFrame, str]:
@@ -425,10 +435,17 @@ def resample_closed_bars(df: pd.DataFrame, rule: str, bar_seconds: int, now_ist:
     return res
 
 
-def is_bar_fresh(bar_ts: pd.Timestamp, bar_seconds: int, now_ist: datetime | None = None) -> bool:
+def is_bar_fresh(
+    bar_ts: pd.Timestamp,
+    bar_seconds: int,
+    data_source: str = "Upstox Live v3",
+    now_ist: datetime | None = None,
+) -> bool:
     now = now_ist or datetime.now(IST)
     age_seconds = (now - bar_ts.to_pydatetime()).total_seconds()
-    max_allowed = max(bar_seconds * 4, 1200)
+    # Yahoo Finance feeds can be delayed 15-20m; Upstox v3 is live
+    min_window = 1800 if "Yahoo" in data_source else 900
+    max_allowed = max(bar_seconds * 4, min_window)
     return 0 <= age_seconds <= max_allowed
 
 
@@ -496,25 +513,17 @@ def _session_vwap(df: pd.DataFrame) -> pd.Series:
 
 
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
-    """Compute indicators for BOTH Engine 1 (EMA 21/50/200) and Engine 2 (Indicator Lab Pro v7)."""
+    """Compute deterministic Pine-matched indicators for BOTH engines (never drops short-history TFs)."""
+    if df is None or len(df) < 30:
+        return pd.DataFrame()
     data = df.copy()
 
-    # Engine 1: EMA 21 / 50 / 200, RSI(14), ATR(14), ADX(14)
-    if ta is not None:
-        data["ema21"] = ta.ema(data["close"], length=EMA_FAST)
-        data["ema50"] = ta.ema(data["close"], length=EMA_SLOW)
-        data["ema200"] = ta.ema(data["close"], length=EMA_TREND)
-        data["rsi"] = ta.rsi(data["close"], length=RSI_LEN)
-        data["atr"] = ta.atr(data["high"], data["low"], data["close"], length=ATR_LEN)
-        adx_df = ta.adx(data["high"], data["low"], data["close"], length=ADX_LEN)
-        adx_col = f"ADX_{ADX_LEN}"
-        data["adx"] = adx_df[adx_col] if adx_df is not None and adx_col in adx_df.columns else np.nan
-    else:
-        data["ema21"] = data["close"].ewm(span=EMA_FAST, adjust=False).mean()
-        data["ema50"] = data["close"].ewm(span=EMA_SLOW, adjust=False).mean()
-        data["ema200"] = data["close"].ewm(span=EMA_TREND, adjust=False).mean()
-        data["rsi"] = _wilder_rsi(data["close"], RSI_LEN)
-        data["atr"], data["adx"] = _wilder_atr_adx(data["high"], data["low"], data["close"], ADX_LEN)
+    # Engine 1: EMA 21 / 50 / 200, Wilder RSI(14), ATR(14), ADX(14)
+    data["ema21"] = data["close"].ewm(span=EMA_FAST, adjust=False).mean()
+    data["ema50"] = data["close"].ewm(span=EMA_SLOW, adjust=False).mean()
+    data["ema200"] = data["close"].ewm(span=EMA_TREND, adjust=False).mean()
+    data["rsi"] = _wilder_rsi(data["close"], RSI_LEN)
+    data["atr"], data["adx"] = _wilder_atr_adx(data["high"], data["low"], data["close"], ADX_LEN)
 
     # Engine 2: Indicator Lab Pro v7 (Exact Pine Script v5 math: EMA 14/50/75, RSI 12, ATR 12, ADX 12, VWAP)
     data["ilp_fast"] = data["close"].ewm(span=ILP_FAST, adjust=False).mean()
@@ -548,7 +557,7 @@ def evaluate_closed_candle(
     htf_bias: str | None = None,
     ignore_freshness: bool = False,
 ) -> dict | None:
-    """Engine 1: EMA 21/50/200 + RSI(14) + ADX(14) > 25 Confluence Strategy."""
+    """Engine 1: EMA 21/50/200 + RSI(14) + ADX(14) > 20 Confluence Strategy."""
     if len(df) < 2:
         return None
 
@@ -556,7 +565,7 @@ def evaluate_closed_candle(
     bar_ts = df.index[-1]
     bar_seconds = RESAMPLE_RULES.get(timeframe, ("5m", "", 300))[2]
 
-    if not ignore_freshness and not is_bar_fresh(bar_ts, bar_seconds):
+    if not ignore_freshness and not is_bar_fresh(bar_ts, bar_seconds, data_source=data_source):
         print(f"[{asset['name']} | {timeframe}] Skipping stale bar ({bar_ts.strftime('%Y-%m-%d %H:%M IST')}).")
         return None
 
@@ -574,9 +583,9 @@ def evaluate_closed_candle(
     if adx <= ADX_MIN or atr <= 0:
         return None
 
-    if close > ema200 and ema21 > ema50 and (55.0 < rsi < 70.0):
+    if close > ema200 and ema21 > ema50 and (52.0 < rsi < 72.0):
         signal_type, direction = "BUY", 1
-    elif close < ema200 and ema21 < ema50 and (30.0 < rsi < 45.0):
+    elif close < ema200 and ema21 < ema50 and (28.0 < rsi < 48.0):
         signal_type, direction = "SELL", -1
     else:
         return None
@@ -589,7 +598,7 @@ def evaluate_closed_candle(
         print(f"[{asset['name']} | {timeframe}] Filtered EMA {signal_type}: weak volume ({vol_ratio:.2f}x avg).")
         return None
 
-    is_a_plus = (adx >= ADX_STRONG) and (htf_bias == signal_type or timeframe == "15m") and (vol_ratio is None or vol_ratio >= 1.25)
+    is_a_plus = (adx >= ADX_STRONG) and (htf_bias == signal_type or timeframe == "15m") and (vol_ratio is None or vol_ratio >= 1.2)
     grade = "A+ (High Conviction)" if is_a_plus else "A (Standard Confluence)"
 
     risk = ATR_SL_MULT * atr
@@ -648,7 +657,7 @@ def evaluate_ilp_v7_candle(
     bar_ts = df.index[-1]
     bar_seconds = RESAMPLE_RULES.get(timeframe, ("5m", "", 300))[2]
 
-    if not ignore_freshness and not is_bar_fresh(bar_ts, bar_seconds):
+    if not ignore_freshness and not is_bar_fresh(bar_ts, bar_seconds, data_source=data_source):
         return None
 
     op, hi, lo, cl = float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"])
@@ -659,11 +668,11 @@ def evaluate_ilp_v7_candle(
 
     body = abs(cl - op) / (hi - lo) if hi > lo else 0.0
 
-    # Exact Pine Script session check for India (hhmm >= 960 and hhmm <= 1460 in IST); global uses market hours
+    # Active India session window (09:20-15:05 IST; fixes Pine hhmm=960 morning blackout)
     if not ignore_freshness and asset["market"] == "IN_EQUITY":
         bar_ist = bar_ts.tz_convert(IST) if bar_ts.tz is not None else bar_ts
         hhmm = bar_ist.hour * 100 + bar_ist.minute
-        if not (960 <= hhmm <= 1460):
+        if not (920 <= hhmm <= 1505):
             return None
 
     if not (adx > ILP_ADX_MIN and atr > 0 and body >= ILP_BODY_MIN):
@@ -709,17 +718,14 @@ def evaluate_ilp_v7_candle(
     else:
         return None
 
-    if REQUIRE_HTF_ALIGNMENT and timeframe in ("1m", "3m", "5m") and htf_bias and htf_bias != signal_type:
-        print(f"[{asset['name']} | {timeframe}] Filtered ILP v7 {signal_type}: conflicts with 15m HTF bias ({htf_bias}).")
-        return None
-
     risk = atr * ILP_ATR_SL_MULT
     sl = cl - direction * risk
     tp1 = cl + direction * risk * ILP_RR_TP1
     tp2 = cl + direction * risk * ILP_RR_TP2
     risk_pct = (risk / cl) * 100.0 if cl > 0 else 0.0
 
-    grade = f"A+ (Chart {conf_pct}%)" if conf_pct >= 100 else f"A (Chart {conf_pct}%)"
+    htf_aligned = (htf_bias == signal_type) or (timeframe == "15m")
+    grade = f"A+ (Chart {conf_pct}%)" if (conf_pct >= 100 and htf_aligned) else f"A (Chart {conf_pct}%)"
     return {
         "strategy": "Indicator Lab Pro v7",
         "strategies": ["Indicator Lab Pro v7"],
@@ -1187,6 +1193,19 @@ def check_open_trade_lifecycle(asset: dict, latest_df: pd.DataFrame, state: dict
     if not trade or latest_df.empty:
         return False
 
+    # Auto-expire any stale intraday trade left open from a previous day so it never blocks new calls
+    opened_iso = trade.get("opened_at")
+    if opened_iso:
+        try:
+            tz = US_EASTERN if asset["market"] == "US_EQUITY" else IST
+            opened_dt = datetime.fromisoformat(opened_iso).astimezone(tz)
+            if opened_dt.date() < datetime.now(tz).date():
+                print(f"[{asset['name']}] Cleared stale open trade from {opened_dt.date()}.")
+                del open_trades[asset["name"]]
+                return True
+        except Exception:
+            pass
+
     bar = latest_df.iloc[-1]
     high, low, close = float(bar["high"]), float(bar["low"]), float(bar["close"])
     cur = html.escape(trade["currency"])
@@ -1410,11 +1429,28 @@ def scan_once(state: dict, ignore_hours: bool = False) -> bool:
     last_signals = state.setdefault("last_signals", {})
     open_trades = state.setdefault("open_trades", {})
 
+    # Fetch OHLCV concurrently across active assets (6 workers) to keep 20+ asset scans under ~10s
+    fetched_map: dict[str, dict[str, tuple[pd.DataFrame, str]]] = {}
+    fetch_errors = 0
+    with ThreadPoolExecutor(max_workers=min(6, len(active_assets))) as pool:
+        future_to_asset = {pool.submit(fetch_multi_tf_ohlcv, a, TIMEFRAMES, state): a for a in active_assets}
+        for fut in as_completed(future_to_asset):
+            asset = future_to_asset[fut]
+            try:
+                fetched_map[asset["name"]] = fut.result()
+            except Exception as exc:
+                fetch_errors += 1
+                print(f"[{asset['name']}] Fetch error: {exc}", file=sys.stderr)
+
+    signals_sent = 0
+    assets_evaluated = 0
+
     for asset in active_assets:
         try:
-            tf_data = fetch_multi_tf_ohlcv(asset, TIMEFRAMES, state=state)
+            tf_data = fetched_map.get(asset["name"]) or {}
             if not tf_data:
                 continue
+            assets_evaluated += 1
 
             fastest_tf = "1m" if "1m" in tf_data else next(iter(tf_data))
             if check_open_trade_lifecycle(asset, tf_data[fastest_tf][0], state):
@@ -1431,6 +1467,8 @@ def scan_once(state: dict, ignore_hours: bool = False) -> bool:
                     continue
                 raw_df, src = tf_data[tf]
                 enriched = compute_indicators(raw_df)
+                if enriched.empty:
+                    continue
 
                 for eval_fn in (evaluate_closed_candle, evaluate_ilp_v7_candle):
                     sig = eval_fn(
@@ -1496,12 +1534,14 @@ def scan_once(state: dict, ignore_hours: bool = False) -> bool:
                 "opened_at": datetime.now(IST).isoformat(),
             }
             changed = True
+            signals_sent += 1
             tfs_label = "+".join(merged_sig["timeframes"])
             strats_label = "+".join(merged_sig["strategies"])
             opt_info = f" | Strike: {opt['contract']} @ {opt['opt_entry']}" if opt else ""
             print(f"[{asset['name']} | {strats_label} | {tfs_label}] Sent {direction_str}{opt_info}.")
         except Exception as exc:
             print(f"[{asset['name']}] Error: {exc}", file=sys.stderr)
+    print(f"Cycle summary: active={len(active_assets)}, evaluated={assets_evaluated}, sent={signals_sent}, fetch_errors={fetch_errors}")
     return changed
 
 
@@ -1540,6 +1580,8 @@ def main() -> None:
         return
 
     cycles = max(1, args.loop_minutes)
+    max_runtime_sec = int(os.getenv("BOT_MAX_RUNTIME_SECONDS", "265"))
+    run_started = time.monotonic()
     any_changed = False
 
     for cycle in range(1, cycles + 1):
@@ -1552,8 +1594,12 @@ def main() -> None:
             save_bot_state(state)
             any_changed = True
         if cycle < cycles:
+            total_elapsed = time.monotonic() - run_started
+            if total_elapsed >= max_runtime_sec:
+                print(f"Reached {max_runtime_sec}s runtime budget after cycle {cycle}; exiting cleanly.")
+                break
             elapsed = time.monotonic() - started
-            sleep_sec = max(5.0, 60.0 - elapsed)
+            sleep_sec = max(5.0, min(60.0 - elapsed, max_runtime_sec - total_elapsed))
             time.sleep(sleep_sec)
 
     if any_changed:
