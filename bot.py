@@ -1,8 +1,9 @@
 """Automated Multi-Indicator Confluence Trading Signal Bot for GitHub Actions + Telegram.
 
-Evaluates strictly on the most recently closed candle (iloc[-2]) to prevent repainting,
-filters out sideways chop via ADX(14) > 25, calculates dynamic ATR(14) SL/TP levels,
-and tracks state in last_signal.txt so GitHub Actions never sends duplicate alerts.
+Primary market data: Upstox API v3 (historical + intraday live candles) using UPSTOX_ACCESS_TOKEN,
+with optional Yahoo Finance fallback if UPSTOX_ACCESS_TOKEN is not set.
+Evaluates strictly on confirmed closed candles (no repainting), filters sideways chop via
+ADX(14) > 25, calculates dynamic ATR(14) SL/TP levels, and tracks state in last_signal.txt.
 """
 
 from __future__ import annotations
@@ -11,7 +12,8 @@ import argparse
 import html
 import os
 import sys
-from datetime import datetime
+import urllib.parse
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -28,10 +30,19 @@ except Exception:
 # =============================================================================
 # User Configuration (Easy to Change)
 # =============================================================================
-TICKER = os.getenv("BOT_TICKER", "^NSEI")            # Nifty 50 (^NSEI), BankNifty (^NSEBANK), RELIANCE.NS, etc.
+UPSTOX_INSTRUMENT_KEY = os.getenv("UPSTOX_INSTRUMENT_KEY", "NSE_INDEX|Nifty 50").strip()
+TICKER = os.getenv("BOT_TICKER", "^NSEI")            # Fallback Yahoo ticker
 ASSET_NAME = os.getenv("BOT_ASSET_NAME", "NIFTY 50") # Display name in Telegram alert
-INTERVAL = os.getenv("BOT_INTERVAL", "5m")           # "5m" or "15m"
-LOOKBACK_PERIOD = "15d" if INTERVAL == "5m" else "30d"
+INTERVAL = os.getenv("BOT_INTERVAL", "5m")           # "1m", "3m", "5m", "15m", "30m", "1h"
+
+INTERVAL_MAP: dict[str, tuple[str, int, int]] = {
+    "1m": ("minutes", 1, 60),
+    "3m": ("minutes", 3, 180),
+    "5m": ("minutes", 5, 300),
+    "15m": ("minutes", 15, 900),
+    "30m": ("minutes", 30, 1800),
+    "1h": ("hours", 1, 3600),
+}
 
 EMA_FAST = 21
 EMA_SLOW = 50
@@ -47,6 +58,22 @@ RR_TP2 = 2.5
 
 STATE_FILE = Path(__file__).resolve().parent / "last_signal.txt"
 IST = ZoneInfo("Asia/Kolkata")
+UPSTOX_BASE = "https://api.upstox.com"
+
+
+def load_local_env() -> None:
+    """Load local .env when running on your Mac/server (GitHub Actions injects env via Secrets)."""
+    env_path = Path(__file__).resolve().parent / ".env"
+    if not env_path.exists():
+        return
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        val = val.strip().strip('"').strip("'")
+        if val:
+            os.environ.setdefault(key.strip(), val)
 
 
 def is_indian_market_hours(now_ist: datetime | None = None) -> bool:
@@ -68,28 +95,89 @@ def write_last_signal(signature: str) -> None:
     STATE_FILE.write_text(signature + "\n", encoding="utf-8")
 
 
-def fetch_ohlcv(ticker: str, interval: str, period: str) -> pd.DataFrame:
-    df = yf.download(
-        ticker,
-        interval=interval,
-        period=period,
-        progress=False,
-        auto_adjust=False,
-    )
-    if df is None or df.empty:
-        raise RuntimeError(f"No OHLCV data returned for {ticker} ({interval}).")
+# =============================================================================
+# Market Data Fetching (Upstox API v3 Primary + Yahoo Finance Fallback)
+# =============================================================================
+def fetch_ohlcv_upstox(instrument_key: str, interval: str, lookback_days: int = 25) -> pd.DataFrame:
+    """Fetch historical + today's intraday candles from Upstox API v3."""
+    token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("UPSTOX_ACCESS_TOKEN is not set.")
+    if interval not in INTERVAL_MAP:
+        raise ValueError(f"Unsupported interval '{interval}'. Choose from: {', '.join(INTERVAL_MAP)}")
 
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = [col[0] for col in df.columns]
+    unit, num, bar_seconds = INTERVAL_MAP[interval]
+    enc_key = urllib.parse.quote(instrument_key, safe="")
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
 
-    df = df.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]].dropna()
-    if df.index.tz is None:
-        df.index = df.index.tz_localize("UTC").tz_convert(IST)
-    else:
-        df.index = df.index.tz_convert(IST)
+    today = datetime.now(IST).date()
+    start_date = today - timedelta(days=lookback_days)
+    end_date = today - timedelta(days=1)
+
+    hist_url = f"{UPSTOX_BASE}/v3/historical-candle/{enc_key}/{unit}/{num}/{end_date}/{start_date}"
+    intra_url = f"{UPSTOX_BASE}/v3/historical-candle/intraday/{enc_key}/{unit}/{num}"
+
+    raw_rows: list[list] = []
+    for url in (hist_url, intra_url):
+        resp = requests.get(url, headers=headers, timeout=20)
+        resp.raise_for_status()
+        payload = resp.json()
+        if payload.get("status") != "success":
+            raise RuntimeError(f"Upstox API error: {payload}")
+        raw_rows.extend((payload.get("data") or {}).get("candles") or [])
+
+    if not raw_rows:
+        raise RuntimeError(f"Upstox returned no candles for {instrument_key} ({interval}).")
+
+    now_ist = datetime.now(IST)
+    records: list[dict] = []
+    for row in raw_rows:
+        ts = pd.Timestamp(row[0]).tz_convert(IST)
+        # Drop any currently forming candle (anti-repainting)
+        if ts.to_pydatetime() + timedelta(seconds=bar_seconds + 5) > now_ist:
+            continue
+        records.append(
+            {
+                "ts": ts,
+                "open": float(row[1]),
+                "high": float(row[2]),
+                "low": float(row[3]),
+                "close": float(row[4]),
+                "volume": float(row[5]),
+            }
+        )
+
+    if not records:
+        raise RuntimeError(f"No closed Upstox candles available for {instrument_key} ({interval}).")
+
+    df = pd.DataFrame(records).drop_duplicates(subset=["ts"]).set_index("ts").sort_index()
     return df
 
 
+def fetch_ohlcv_yfinance(ticker: str, interval: str) -> pd.DataFrame:
+    period = "15d" if interval in ("1m", "3m", "5m") else "30d"
+    df = yf.download(ticker, interval=interval, period=period, progress=False, auto_adjust=False)
+    if df is None or df.empty:
+        raise RuntimeError(f"No Yahoo Finance data returned for {ticker} ({interval}).")
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = [col[0] for col in df.columns]
+    df = df.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]].dropna()
+    df.index = df.index.tz_localize("UTC").tz_convert(IST) if df.index.tz is None else df.index.tz_convert(IST)
+    # Drop the last (potentially forming) bar for Yahoo Finance
+    return df.iloc[:-1] if len(df) > 1 else df
+
+
+def fetch_ohlcv() -> tuple[pd.DataFrame, str]:
+    """Use Upstox API v3 when UPSTOX_ACCESS_TOKEN is configured; otherwise fall back to Yahoo Finance."""
+    if os.getenv("UPSTOX_ACCESS_TOKEN", "").strip():
+        lookback = 35 if INTERVAL in ("15m", "30m", "1h") else 25
+        return fetch_ohlcv_upstox(UPSTOX_INSTRUMENT_KEY, INTERVAL, lookback_days=lookback), "Upstox Live v3"
+    return fetch_ohlcv_yfinance(TICKER, INTERVAL), "Yahoo Finance"
+
+
+# =============================================================================
+# Indicator Computation & Confluence Evaluation
+# =============================================================================
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     data = df.copy()
 
@@ -138,14 +226,14 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return data.dropna(subset=["ema21", "ema50", "ema200", "rsi", "atr", "adx"])
 
 
-def evaluate_closed_candle(df: pd.DataFrame) -> dict | None:
-    if len(df) < 3:
-        print("Not enough indicator-warmed candles yet.")
+def evaluate_closed_candle(df: pd.DataFrame, data_source: str) -> dict | None:
+    if len(df) < 2:
+        print("Not enough indicator-warmed closed candles yet.")
         return None
 
-    # Anti-repainting rule: evaluate strictly on iloc[-2] (last CLOSED candle), never iloc[-1]
-    bar = df.iloc[-2]
-    bar_ts = df.index[-2]
+    # Forming candles are already excluded during fetch; iloc[-1] is strictly the latest CLOSED candle
+    bar = df.iloc[-1]
+    bar_ts = df.index[-1]
 
     close = float(bar["close"])
     ema21 = float(bar["ema21"])
@@ -156,7 +244,7 @@ def evaluate_closed_candle(df: pd.DataFrame) -> dict | None:
     atr = float(bar["atr"])
 
     print(
-        f"Closed Bar {bar_ts.strftime('%Y-%m-%d %H:%M IST')} | "
+        f"[{data_source}] Closed Bar {bar_ts.strftime('%Y-%m-%d %H:%M IST')} | "
         f"Close={close:.2f} | EMA21={ema21:.2f} | EMA50={ema50:.2f} | EMA200={ema200:.2f} | "
         f"RSI={rsi:.1f} | ADX={adx:.1f} | ATR={atr:.2f}"
     )
@@ -189,7 +277,8 @@ def evaluate_closed_candle(df: pd.DataFrame) -> dict | None:
 
     return {
         "asset": ASSET_NAME,
-        "ticker": TICKER,
+        "instrument": UPSTOX_INSTRUMENT_KEY if data_source.startswith("Upstox") else TICKER,
+        "data_source": data_source,
         "interval": INTERVAL,
         "signal": signal_type,
         "entry": round(close, 2),
@@ -203,21 +292,22 @@ def evaluate_closed_candle(df: pd.DataFrame) -> dict | None:
         "adx": round(adx, 1),
         "atr": round(atr, 2),
         "timestamp_ist": bar_ts.strftime("%Y-%m-%d %H:%M IST"),
-        "signature": f"{bar_ts.isoformat()}|{TICKER}|{INTERVAL}|{signal_type}",
+        "signature": f"{bar_ts.isoformat()}|{UPSTOX_INSTRUMENT_KEY}|{INTERVAL}|{signal_type}",
     }
 
 
 def format_telegram_html(sig: dict) -> str:
     icon = "🟢" if sig["signal"] == "BUY" else "🔴"
     asset = html.escape(sig["asset"])
-    ticker = html.escape(sig["ticker"])
+    inst = html.escape(sig["instrument"])
+    src = html.escape(sig["data_source"])
     tf = html.escape(sig["interval"])
     ts = html.escape(sig["timestamp_ist"])
 
     return (
-        f"🚨 <b>{icon} {sig['signal']} SIGNAL — {asset} ({ticker})</b> 🚨\n"
-        f"⏱ <b>Timeframe:</b> {tf} (Closed Candle)\n"
-        f"🕒 <b>Timestamp:</b> {ts}\n\n"
+        f"🚨 <b>{icon} {sig['signal']} SIGNAL — {asset}</b> 🚨\n"
+        f"📡 <b>Feed:</b> {src} ({inst})\n"
+        f"⏱ <b>Timeframe:</b> {tf} (Closed Candle) | 🕒 {ts}\n\n"
         f"🎯 <b>Trade Levels (ATR-Based):</b>\n"
         f"• <b>Entry Price:</b> ₹{sig['entry']:.2f}\n"
         f"• <b>Stop-Loss:</b> ₹{sig['sl']:.2f} <i>(1.5× ATR | Risk: {sig['risk_pct']:.2f}%)</i>\n"
@@ -253,19 +343,56 @@ def send_telegram_alert(message_html: str) -> None:
         raise RuntimeError(f"Telegram API error: {data}")
 
 
+def format_test_telegram_html(df: pd.DataFrame, data_source: str) -> str:
+    bar = df.iloc[-1]
+    bar_ts = df.index[-1]
+    close = float(bar["close"])
+    atr = float(bar["atr"])
+    rsi = float(bar["rsi"])
+    adx = float(bar["adx"])
+    risk = ATR_SL_MULT * atr
+    sl = close - risk
+    tp1 = close + risk * RR_TP1
+    tp2 = close + risk * RR_TP2
+    risk_pct = (risk / close) * 100.0 if close > 0 else 0.0
+    inst = html.escape(UPSTOX_INSTRUMENT_KEY if data_source.startswith("Upstox") else TICKER)
+    return (
+        f"🧪 <b>TEST CALL — {html.escape(ASSET_NAME)} (Pipeline Verified)</b> 🧪\n"
+        f"📡 <b>Feed:</b> {html.escape(data_source)} ({inst})\n"
+        f"⏱ <b>Timeframe:</b> {html.escape(INTERVAL)} | 🕒 {html.escape(bar_ts.strftime('%Y-%m-%d %H:%M IST'))}\n\n"
+        f"🎯 <b>Sample ATR Levels from Live Closed Bar:</b>\n"
+        f"• <b>Close Price:</b> ₹{close:.2f}\n"
+        f"• <b>Sample SL (1.5× ATR):</b> ₹{sl:.2f} <i>(Risk: {risk_pct:.2f}%)</i>\n"
+        f"• <b>Sample TP1 (1:{RR_TP1}):</b> ₹{tp1:.2f}\n"
+        f"• <b>Sample TP2 (1:{RR_TP2}):</b> ₹{tp2:.2f}\n\n"
+        f"📊 <b>Live Indicators:</b> RSI(14) = {rsi:.1f} | ADX(14) = {adx:.1f} | ATR(14) = {atr:.2f}\n"
+        f"⚠️ <i>Test message only — NOT a live trade signal.</i>"
+    )
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Automated Nifty 50 Confluence Signal Bot.")
+    load_local_env()
+    parser = argparse.ArgumentParser(description="Automated Nifty 50 Confluence Signal Bot (Upstox v3).")
     parser.add_argument("--ignore-hours", action="store_true", help="Run even outside NSE market hours.")
+    parser.add_argument("--test-alert", action="store_true", help="Fetch live data and send a test Telegram alert.")
     args = parser.parse_args()
 
-    ignore_hours = args.ignore_hours or os.getenv("IGNORE_MARKET_HOURS", "false").strip().lower() == "true"
+    send_test = args.test_alert or os.getenv("SEND_TEST_ALERT", "false").strip().lower() == "true"
+    ignore_hours = send_test or args.ignore_hours or os.getenv("IGNORE_MARKET_HOURS", "false").strip().lower() == "true"
     if not ignore_hours and not is_indian_market_hours():
         print("Outside NSE market hours (Mon-Fri 09:15-15:15 IST). Exiting quietly.")
         return
 
-    raw_df = fetch_ohlcv(TICKER, INTERVAL, LOOKBACK_PERIOD)
+    raw_df, data_source = fetch_ohlcv()
     enriched_df = compute_indicators(raw_df)
-    signal = evaluate_closed_candle(enriched_df)
+
+    if send_test:
+        msg = format_test_telegram_html(enriched_df, data_source)
+        send_telegram_alert(msg)
+        print(f"Sent TEST Telegram alert using live {data_source} data.")
+        return
+
+    signal = evaluate_closed_candle(enriched_df, data_source)
     if not signal:
         return
 
