@@ -5,7 +5,7 @@ on:
     # GitHub Actions minimum cron interval is 5 minutes; each run executes 5 one-minute scan cycles
     # (effective 1-minute cadence). Covers India (09:15-15:15 IST), Commodities (09:00-23:30 IST),
     # and US Equities (09:30-16:00 ET) Mon-Fri.
-    - cron: "*/5 * * * 1-5"
+    - cron: "* * * * 1-5"
   workflow_dispatch:
     inputs:
       ignore_market_hours:
