@@ -1,0 +1,66 @@
+name: Long-Term Stock Research Agent
+
+on:
+  schedule:
+    # Runs automatically every Sunday at 10:00 AM IST (04:30 UTC)
+    - cron: "30 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      market:
+        description: "Market universe to research"
+        required: false
+        default: "BOTH"
+        type: choice
+        options:
+          - "BOTH"
+          - "INDIA"
+          - "US"
+      top_n:
+        description: "Top N long-term picks per market"
+        required: false
+        default: "5"
+        type: choice
+        options:
+          - "3"
+          - "5"
+          - "8"
+
+permissions:
+  contents: write
+
+jobs:
+  long-term-research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Long-Term Stock Research Agent
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          RESEARCH_MARKET: ${{ github.event.inputs.market || 'BOTH' }}
+          TOP_N_PER_MARKET: ${{ github.event.inputs.top_n || '5' }}
+        run: python research_agent.py
+
+      - name: Commit weekly research reports to repo
+        run: |
+          if [ -d reports ] && [ -n "$(git status --porcelain reports/)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add reports/
+            git commit -m "docs: publish weekly long-term stock research report [skip ci]"
+            git push
+          fi
