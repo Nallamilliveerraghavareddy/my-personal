@@ -1,0 +1,60 @@
+name: Nifty 50 Trading Signal Bot
+
+on:
+  schedule:
+    # Indian Market Hours: Mon-Fri, 09:15 IST to 15:15 IST (03:45 UTC to 09:45 UTC)
+    - cron: "45-55/5 3 * * 1-5"
+    - cron: "*/5 4-8 * * 1-5"
+    - cron: "0-45/5 9 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      ignore_market_hours:
+        description: "Run test scan outside NSE market hours"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: trading-signal-bot
+  cancel-in-progress: false
+
+jobs:
+  run-signal-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run trading signal bot
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          IGNORE_MARKET_HOURS: ${{ github.event.inputs.ignore_market_hours || 'false' }}
+        run: python bot.py
+
+      - name: Commit updated last_signal.txt (prevent duplicates)
+        run: |
+          if [ -f last_signal.txt ] && [ -n "$(git status --porcelain last_signal.txt)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add last_signal.txt
+            git commit -m "chore: update last_signal.txt [skip ci]"
+            git push
+          fi
