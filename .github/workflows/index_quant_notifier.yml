@@ -1,0 +1,112 @@
+name: Index Trading Telegram Notifier (15m Cron)
+
+on:
+  schedule:
+    # Every 15 minutes, Mon-Fri, 03:00-10:45 UTC (08:30-16:15 IST).
+    # notify_telegram.py enforces exact NSE hours (09:15-15:30 IST) and exits cleanly outside market hours.
+    - cron: "*/15 3-10 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      indices:
+        description: "Comma-separated indices to scan"
+        required: false
+        default: "NIFTY50,BANKNIFTY,FINNIFTY,SENSEX"
+        type: string
+      timeframe:
+        description: "Candle timeframe"
+        required: false
+        default: "15m"
+        type: choice
+        options:
+          - "15m"
+          - "5m"
+          - "1h"
+      strategy:
+        description: "Strategy mode"
+        required: false
+        default: "quant"
+        type: choice
+        options:
+          - "quant"
+          - "scalp"
+          - "swing"
+      min_confidence:
+        description: "Minimum confidence for BUY/SELL alerts"
+        required: false
+        default: "Medium"
+        type: choice
+        options:
+          - "Low"
+          - "Medium"
+          - "High"
+      ignore_market_hours:
+        description: "Run scan even outside NSE market hours"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      send_wait_alerts:
+        description: "Include NO TRADE - WAIT alerts"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      send_test_summary:
+        description: "Send a summary message after scan (useful for testing)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+concurrency:
+  group: index-telegram-notifier
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore alert deduplication state
+        uses: actions/cache@v5
+        with:
+          path: state
+          key: index-telegram-notifier-state-${{ github.run_id }}
+          restore-keys: |
+            index-telegram-notifier-state-
+
+      - name: Run 15-minute index quant scan & Telegram notifier
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          NOTIFY_INDICES: ${{ github.event.inputs.indices || vars.NOTIFY_INDICES || 'NIFTY50,BANKNIFTY,FINNIFTY,SENSEX' }}
+          NOTIFY_TIMEFRAME: ${{ github.event.inputs.timeframe || vars.NOTIFY_TIMEFRAME || '15m' }}
+          NOTIFY_STRATEGY: ${{ github.event.inputs.strategy || vars.NOTIFY_STRATEGY || 'quant' }}
+          MIN_CONFIDENCE: ${{ github.event.inputs.min_confidence || vars.MIN_CONFIDENCE || 'Medium' }}
+          SIGNAL_COOLDOWN_MINUTES: ${{ vars.SIGNAL_COOLDOWN_MINUTES || '45' }}
+          IGNORE_MARKET_HOURS: ${{ github.event.inputs.ignore_market_hours || 'false' }}
+          SEND_WAIT_ALERTS: ${{ github.event.inputs.send_wait_alerts || 'false' }}
+          SEND_TEST_SUMMARY: ${{ github.event.inputs.send_test_summary || 'false' }}
+          NOTIFIER_STATE_FILE: state/telegram_notifier_state.json
+        run: python notify_telegram.py
