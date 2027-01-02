@@ -1,4 +1,4 @@
-name: Index Trading Telegram Notifier (15m Cron)
+name: Index Trading Telegram Notifier (15m Multi-TF Cron)
 
 on:
   schedule:
@@ -12,24 +12,11 @@ on:
         required: false
         default: "NIFTY50,BANKNIFTY,FINNIFTY,SENSEX"
         type: string
-      timeframe:
-        description: "Candle timeframe"
+      profiles:
+        description: "Comma-separated strategy:timeframe pairs (default scans scalp, quant & swing across all TFs)"
         required: false
-        default: "15m"
-        type: choice
-        options:
-          - "15m"
-          - "5m"
-          - "1h"
-      strategy:
-        description: "Strategy mode"
-        required: false
-        default: "quant"
-        type: choice
-        options:
-          - "quant"
-          - "scalp"
-          - "swing"
+        default: "scalp:5m,quant:15m,swing:1h,swing:1d"
+        type: string
       min_confidence:
         description: "Minimum confidence for BUY/SELL alerts"
         required: false
@@ -95,16 +82,14 @@ jobs:
           restore-keys: |
             index-telegram-notifier-state-
 
-      - name: Run 15-minute index quant scan & Telegram notifier
+      - name: Run 15-minute multi-TF (scalp/quant/swing) index quant scan & Telegram notifier
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
           NOTIFY_INDICES: ${{ github.event.inputs.indices || vars.NOTIFY_INDICES || 'NIFTY50,BANKNIFTY,FINNIFTY,SENSEX' }}
-          NOTIFY_TIMEFRAME: ${{ github.event.inputs.timeframe || vars.NOTIFY_TIMEFRAME || '15m' }}
-          NOTIFY_STRATEGY: ${{ github.event.inputs.strategy || vars.NOTIFY_STRATEGY || 'quant' }}
+          NOTIFY_PROFILES: ${{ github.event.inputs.profiles || vars.NOTIFY_PROFILES || 'scalp:5m,quant:15m,swing:1h,swing:1d' }}
           MIN_CONFIDENCE: ${{ github.event.inputs.min_confidence || vars.MIN_CONFIDENCE || 'Medium' }}
-          SIGNAL_COOLDOWN_MINUTES: ${{ vars.SIGNAL_COOLDOWN_MINUTES || '45' }}
           IGNORE_MARKET_HOURS: ${{ github.event.inputs.ignore_market_hours || 'false' }}
           SEND_WAIT_ALERTS: ${{ github.event.inputs.send_wait_alerts || 'false' }}
           SEND_TEST_SUMMARY: ${{ github.event.inputs.send_test_summary || 'false' }}

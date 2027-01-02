@@ -1,9 +1,11 @@
-"""15-minute Index Trading Telegram Notifier for Stock Agent.
+"""15-minute Multi-Timeframe Index Trading Telegram Notifier for Stock Agent.
 
-Uses the 5-pillar IndexQuantAgent (Yahoo Finance by default, optional Upstox v2
-live candles & option chain when UPSTOX_ACCESS_TOKEN is set), enforces NSE market
-hours in IST, deduplicates alerts across cron runs via a JSON state file, and
-delivers clean HTML trade alerts to Telegram.
+Automatically scans configured indices across multiple timeframes and strategies
+(default: scalp on 5m, quant on 15m, swing on 1h and 1d) using the 5-pillar
+IndexQuantAgent (Upstox v2 live candles & option chain when UPSTOX_ACCESS_TOKEN
+is set, otherwise Yahoo Finance). Enforces NSE hours in IST, deduplicates alerts
+per (index, timeframe, strategy) with strategy-aware cooldowns, and sends crisp
+HTML trade alerts to Telegram.
 """
 
 from __future__ import annotations
@@ -32,9 +34,22 @@ IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 NSE_OPEN = dt_time(9, 15)
 NSE_CLOSE = dt_time(15, 30)
 DEFAULT_INDICES = ["NIFTY50", "BANKNIFTY", "FINNIFTY", "SENSEX"]
+DEFAULT_PROFILES = "scalp:5m,quant:15m,swing:1h,swing:1d"
 DEFAULT_STATE_PATH = Path("state/telegram_notifier_state.json")
 CONFIDENCE_RANK = {"Low": 1, "Medium": 2, "High": 3}
+VALID_STRATEGIES = {"quant", "scalp", "swing"}
+VALID_TIMEFRAMES = {"1m", "3m", "5m", "15m", "1h", "1d"}
 TELEGRAM_MAX_LEN = 4096
+
+DEFAULT_STRATEGY_COOLDOWN_MINUTES: dict[tuple[str, str], int] = {
+    ("scalp", "1m"): 15,
+    ("scalp", "3m"): 20,
+    ("scalp", "5m"): 30,
+    ("quant", "5m"): 30,
+    ("quant", "15m"): 45,
+    ("swing", "1h"): 120,
+    ("swing", "1d"): 240,
+}
 
 
 def is_nse_market_open(now_ist: Optional[datetime] = None) -> bool:
@@ -69,6 +84,41 @@ def save_state(state_path: Path, state: dict[str, Any]) -> None:
 
 def make_alert_key(index_key: str, timeframe: str, strategy: str) -> str:
     return f"{index_key.upper()}|{timeframe.lower()}|{strategy.lower()}"
+
+
+def parse_profiles(raw: str) -> list[tuple[str, str]]:
+    """Parse 'scalp:5m,quant:15m,swing:1h,swing:1d' into deduplicated (strategy, timeframe) tuples."""
+    profiles: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for part in raw.split(","):
+        token = part.strip().lower()
+        if not token:
+            continue
+        if ":" not in token:
+            raise ValueError(f"Invalid profile '{part}': expected 'strategy:timeframe' (e.g. scalp:5m).")
+        strategy, timeframe = [item.strip() for item in token.split(":", 1)]
+        if strategy not in VALID_STRATEGIES:
+            raise ValueError(f"Unsupported strategy '{strategy}'. Valid: {sorted(VALID_STRATEGIES)}")
+        if timeframe not in VALID_TIMEFRAMES:
+            raise ValueError(f"Unsupported timeframe '{timeframe}'. Valid: {sorted(VALID_TIMEFRAMES)}")
+        pair = (strategy, timeframe)
+        if pair not in seen:
+            seen.add(pair)
+            profiles.append(pair)
+    if not profiles:
+        return parse_profiles(DEFAULT_PROFILES)
+    return profiles
+
+
+def resolve_cooldown_minutes(
+    strategy: str,
+    timeframe: str,
+    override_minutes: Optional[int] = None,
+) -> int:
+    """Return explicit cooldown override if provided, else smart default by strategy/timeframe."""
+    if override_minutes is not None and override_minutes >= 0:
+        return override_minutes
+    return DEFAULT_STRATEGY_COOLDOWN_MINUTES.get((strategy.lower(), timeframe.lower()), 45)
 
 
 def should_send_report(
@@ -141,6 +191,15 @@ def _esc(value: Any) -> str:
     return html.escape(str(value), quote=False)
 
 
+def _strategy_badge(strategy: str) -> str:
+    s = strategy.lower()
+    if s == "scalp":
+        return "⚡ SCALP"
+    if s == "swing":
+        return "📈 SWING"
+    return "🧠 QUANT"
+
+
 def format_telegram_message(
     report: TradeReport,
     *,
@@ -159,7 +218,7 @@ def format_telegram_message(
         header = "⏸ <b>NO TRADE - WAIT</b>"
 
     lines = [
-        f"{header} | <b>{_esc(snap.index_name)}</b> ({_esc(snap.timeframe)} · {_esc(report.strategy.upper())})",
+        f"{header} | <b>{_esc(snap.index_name)}</b> ({_esc(snap.timeframe)} · {_strategy_badge(report.strategy)})",
         f"Spot: <b>{snap.last_close:,.2f}</b> | Conf: <b>{_esc(report.confidence)}</b> | Regime: {_esc(report.market_regime)}",
         f"Candle: <code>{_esc(snap.last_timestamp)}</code> | Feed: {_esc(data_source)}",
     ]
@@ -196,7 +255,6 @@ def format_telegram_message(
         else:
             lines.append(f"• Strike: {_esc(ex.options_strike_suggestion)}")
 
-    # Compact 5-pillar technical summary
     vix_txt = f"{snap.vix:.2f}" if snap.vix is not None else "N/A"
     lines.extend(
         [
@@ -233,25 +291,26 @@ def format_telegram_message(
 
 
 def format_status_summary(
-    results: list[tuple[str, TradeReport, str]],
-    timeframe: str,
-    strategy: str,
+    results: list[tuple[str, str, str, TradeReport, str]],
     scanned_at_ist: Optional[datetime] = None,
 ) -> str:
-    """Format a compact summary message for manual test runs or heartbeat checks."""
+    """Format a compact multi-timeframe summary message for manual test runs."""
     ts_ist = (scanned_at_ist or datetime.now(IST)).astimezone(IST).strftime("%Y-%m-%d %H:%M IST")
     lines = [
-        f"📊 <b>Index Quant Scan Summary</b> ({_esc(timeframe)} · {_esc(strategy.upper())})",
+        "📊 <b>Multi-TF Index Scan Summary</b>",
         f"<i>{ts_ist}</i>",
         "",
     ]
-    for index_key, report, note in results:
+    for index_key, strategy, timeframe, report, note in results:
         icon = "🟢" if report.signal == "BUY" else ("🔴" if report.signal == "SELL" else "⏸")
         lines.append(
-            f"{icon} <b>{_esc(index_key)}</b>: {_esc(report.signal)} "
-            f"(Spot {report.snapshot.last_close:,.2f} | {report.confidence} | {_esc(note)})"
+            f"{icon} <b>{_esc(index_key)}</b> {_esc(timeframe)}·{_esc(strategy.upper())}: "
+            f"{_esc(report.signal)} ({report.confidence} | {report.snapshot.last_close:,.2f} | {_esc(note)})"
         )
-    return "\n".join(lines)
+    msg = "\n".join(lines)
+    if len(msg) > TELEGRAM_MAX_LEN:
+        return msg[: TELEGRAM_MAX_LEN - 3] + "..."
+    return msg
 
 
 def send_telegram_message(
@@ -281,31 +340,38 @@ def send_telegram_message(
     return data
 
 
-def load_market_bundle(
+def load_index_bundles(
     index_key: str,
-    timeframe: str,
+    timeframes: list[str],
     *,
     demo: Optional[str] = None,
     upstox_client: Optional[UpstoxClient] = None,
-) -> tuple[MarketBundle, Optional[DerivativesData], str]:
-    """Load market data via demo generator, Upstox (if configured), or Yahoo Finance."""
+) -> tuple[dict[str, MarketBundle], Optional[DerivativesData], str]:
+    """Fetch all required timeframes for an index once (Upstox batch first, Yahoo fallback)."""
+    unique_tfs = list(dict.fromkeys(tf.lower() for tf in timeframes))
     if demo:
-        return generate_demo_bundle(index_key, timeframe=timeframe, scenario=demo), None, f"Demo ({demo})"
+        bundles = {
+            tf: generate_demo_bundle(index_key, timeframe=tf, scenario=demo)
+            for tf in unique_tfs
+        }
+        return bundles, None, f"Demo ({demo})"
 
     if upstox_client is not None:
         try:
             resolve_upstox_instrument_key(index_key)
-            bundle, derivatives = upstox_client.fetch_market_bundle(
+            bundles, derivatives = upstox_client.fetch_multi_timeframe_bundles(
                 index_name=index_key,
-                timeframe=timeframe,
+                timeframes=unique_tfs,
                 include_option_chain=True,
             )
-            return bundle, derivatives, "Upstox v2 Live"
+            return bundles, derivatives, "Upstox v2 Live"
         except Exception as exc:
             print(f"[{index_key}] Upstox unavailable ({exc}); falling back to Yahoo Finance.")
 
-    bundle = fetch_live_market_data(index_name=index_key, timeframe=timeframe)
-    return bundle, None, "Yahoo Finance"
+    bundles = {}
+    for tf in unique_tfs:
+        bundles[tf] = fetch_live_market_data(index_name=index_key, timeframe=tf)
+    return bundles, None, "Yahoo Finance"
 
 
 def parse_indices(raw: str) -> list[str]:
@@ -315,7 +381,7 @@ def parse_indices(raw: str) -> list[str]:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="15-minute Index Trading Telegram Notifier powered by Stock Agent"
+        description="15-minute Multi-Timeframe Index Trading Telegram Notifier"
     )
     parser.add_argument(
         "--indices",
@@ -323,16 +389,24 @@ def parse_args() -> argparse.Namespace:
         help="Comma-separated indices to scan (default: NIFTY50,BANKNIFTY,FINNIFTY,SENSEX)",
     )
     parser.add_argument(
+        "--profiles",
+        default=os.getenv("NOTIFY_PROFILES", DEFAULT_PROFILES),
+        help=(
+            "Comma-separated strategy:timeframe pairs to scan automatically "
+            f"(default: {DEFAULT_PROFILES})"
+        ),
+    )
+    parser.add_argument(
         "--timeframe",
-        default=os.getenv("NOTIFY_TIMEFRAME", "15m"),
-        choices=["1m", "3m", "5m", "15m", "1h", "1d"],
-        help="Candle timeframe to analyze (default: 15m)",
+        default=None,
+        choices=sorted(VALID_TIMEFRAMES),
+        help="Optional single-timeframe override (used with --strategy)",
     )
     parser.add_argument(
         "--strategy",
-        default=os.getenv("NOTIFY_STRATEGY", "quant"),
-        choices=["quant", "scalp", "swing"],
-        help="Strategy mode (default: quant)",
+        default=None,
+        choices=sorted(VALID_STRATEGIES),
+        help="Optional single-strategy override (used with --timeframe)",
     )
     parser.add_argument(
         "--min-confidence",
@@ -343,8 +417,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cooldown-minutes",
         type=int,
-        default=int(os.getenv("SIGNAL_COOLDOWN_MINUTES", "45")),
-        help="Suppress duplicate alerts for the same direction within this window (default: 45)",
+        default=(
+            int(os.getenv("SIGNAL_COOLDOWN_MINUTES"))
+            if os.getenv("SIGNAL_COOLDOWN_MINUTES", "").strip()
+            else None
+        ),
+        help=(
+            "Optional global cooldown override in minutes; when omitted uses smart defaults "
+            "(scalp 5m=30m, quant 15m=45m, swing 1h=120m, swing 1d=240m)"
+        ),
     )
     parser.add_argument(
         "--state-file",
@@ -404,6 +485,16 @@ def main() -> int:
         print("Error: TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set (or pass --dry-run).")
         return 1
 
+    if args.timeframe or args.strategy:
+        profiles = [(args.strategy or "quant", args.timeframe or "15m")]
+    else:
+        profiles = parse_profiles(args.profiles)
+
+    required_timeframes = list(dict.fromkeys(tf for _, tf in profiles))
+    indices = parse_indices(args.indices)
+    state = load_state(args.state_file)
+    agent = IndexQuantAgent(use_llm=False)
+
     upstox_token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
     upstox_client: Optional[UpstoxClient] = None
     if upstox_token and not args.demo:
@@ -412,70 +503,75 @@ def main() -> int:
         except Exception as exc:
             print(f"Warning: Could not initialize Upstox client ({exc}); using Yahoo Finance.")
 
-    indices = parse_indices(args.indices)
-    state = load_state(args.state_file)
-    agent = IndexQuantAgent(use_llm=False)
-
     sent_count = 0
     error_count = 0
-    summary_rows: list[tuple[str, TradeReport, str]] = []
+    summary_rows: list[tuple[str, str, str, TradeReport, str]] = []
 
     try:
         for index_key in indices:
             try:
-                bundle, derivatives, data_source = load_market_bundle(
+                bundles, derivatives, data_source = load_index_bundles(
                     index_key,
-                    args.timeframe,
+                    required_timeframes,
                     demo=args.demo,
                     upstox_client=upstox_client,
                 )
-                report = agent.evaluate(
-                    bundle,
-                    derivatives=derivatives,
-                    strategy=args.strategy,
-                )
-                send_flag, reason = should_send_report(
-                    report,
-                    index_key,
-                    args.timeframe,
-                    args.strategy,
-                    state,
-                    now_utc=now_utc,
-                    cooldown_minutes=args.cooldown_minutes,
-                    min_confidence=args.min_confidence,
-                    send_wait=args.send_wait,
-                )
-                print(
-                    f"[{index_key}] {report.signal} | Conf={report.confidence} | "
-                    f"Spot={report.snapshot.last_close:,.2f} | Send={send_flag} ({reason})"
-                )
-                summary_rows.append((index_key, report, "sent" if send_flag else reason))
-
-                if send_flag:
-                    message = format_telegram_message(
-                        report,
-                        data_source=data_source,
-                        scanned_at_ist=now_ist,
-                    )
-                    if args.dry_run:
-                        print("\n--- DRY RUN TELEGRAM MESSAGE ---")
-                        print(message)
-                        print("--- END MESSAGE ---\n")
-                    else:
-                        send_telegram_message(bot_token, chat_id, message)
-                    record_alert(state, index_key, args.timeframe, args.strategy, report, now_utc=now_utc)
-                    sent_count += 1
             except Exception as exc:
                 error_count += 1
-                print(f"[{index_key}] Error during scan: {exc}")
+                print(f"[{index_key}] Error loading market data: {exc}")
+                continue
+
+            for strategy, timeframe in profiles:
+                try:
+                    bundle = bundles[timeframe]
+                    report = agent.evaluate(
+                        bundle,
+                        derivatives=derivatives,
+                        strategy=strategy,
+                    )
+                    cooldown_mins = resolve_cooldown_minutes(
+                        strategy,
+                        timeframe,
+                        override_minutes=args.cooldown_minutes,
+                    )
+                    send_flag, reason = should_send_report(
+                        report,
+                        index_key,
+                        timeframe,
+                        strategy,
+                        state,
+                        now_utc=now_utc,
+                        cooldown_minutes=cooldown_mins,
+                        min_confidence=args.min_confidence,
+                        send_wait=args.send_wait,
+                    )
+                    print(
+                        f"[{index_key} | {strategy}:{timeframe}] {report.signal} | "
+                        f"Conf={report.confidence} | Spot={report.snapshot.last_close:,.2f} | "
+                        f"Send={send_flag} ({reason})"
+                    )
+                    summary_rows.append((index_key, strategy, timeframe, report, "sent" if send_flag else reason))
+
+                    if send_flag:
+                        message = format_telegram_message(
+                            report,
+                            data_source=data_source,
+                            scanned_at_ist=now_ist,
+                        )
+                        if args.dry_run:
+                            print("\n--- DRY RUN TELEGRAM MESSAGE ---")
+                            print(message)
+                            print("--- END MESSAGE ---\n")
+                        else:
+                            send_telegram_message(bot_token, chat_id, message)
+                        record_alert(state, index_key, timeframe, strategy, report, now_utc=now_utc)
+                        sent_count += 1
+                except Exception as exc:
+                    error_count += 1
+                    print(f"[{index_key} | {strategy}:{timeframe}] Error during scan: {exc}")
 
         if args.send_test_summary and summary_rows:
-            summary_msg = format_status_summary(
-                summary_rows,
-                timeframe=args.timeframe,
-                strategy=args.strategy,
-                scanned_at_ist=now_ist,
-            )
+            summary_msg = format_status_summary(summary_rows, scanned_at_ist=now_ist)
             if args.dry_run:
                 print("\n--- DRY RUN SUMMARY MESSAGE ---")
                 print(summary_msg)
@@ -492,7 +588,6 @@ def main() -> int:
     print(
         f"Scan complete: {len(summary_rows)} analyzed, {sent_count} alerted, {error_count} errors."
     )
-    # Fail workflow only if every requested index failed to scan
     if summary_rows == [] and error_count > 0:
         return 1
     return 0
